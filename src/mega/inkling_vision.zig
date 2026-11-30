@@ -645,11 +645,63 @@ pub const VisionEncoder = struct {
     layers: []LayerWeights,
     proj_in_w: weights.Weight,
     proj_out_w: weights.Weight,
+    owned_fp8: []metal.Buffer = &.{},
+
+    fn readFp8Scale(bf: weights.BlockFp8, idx: usize) f32 {
+        const bytes = bf.scales.structs(u8)[bf.scale_offset..];
+        return switch (bf.scale_dtype) {
+            0 => @bitCast(std.mem.readInt(u32, bytes[idx * 4 ..][0..4], .little)),
+            1 => @floatCast(@as(f16, @bitCast(std.mem.readInt(u16, bytes[idx * 2 ..][0..2], .little)))),
+            else => @bitCast(@as(u32, std.mem.readInt(u16, bytes[idx * 2 ..][0..2], .little)) << 16),
+        };
+    }
+
+    fn maybeDequantFp8(ctx: metal.Context, gpa: Allocator, owned: *std.ArrayList(metal.Buffer), w: weights.Weight) !weights.Weight {
+        const bf = w.block_fp8 orelse return w;
+        if (w.tensor.shape.len != 2) return error.WeightShapeMismatch;
+        const rows = w.tensor.shape[0];
+        const cols = w.tensor.shape[1];
+        const n_elems = rows * cols;
+        const n_words = (n_elems + 1) / 2;
+        const buf = try ctx.alloc(@max(n_words, 1));
+        errdefer buf.deinit();
+
+        const src = w.buffer.structs(u8)[w.tensor.offset..][0..n_elems];
+        const dst = buf.structs(u16)[0..n_elems];
+        const col_block = bf.col_block;
+        for (0..rows) |r| {
+            const rb = if (bf.row_block <= 1) r else r / bf.row_block;
+            const row_src = src[r * cols ..][0..cols];
+            const row_dst = dst[r * cols ..][0..cols];
+            for (0..cols) |c| {
+                const sc = readFp8Scale(bf, rb * bf.scale_cols + c / col_block);
+                const val: f32 = weights.decodeE4M3(row_src[c]) * sc;
+                var bits: u32 = @bitCast(val);
+                if ((bits & 0x7f80_0000) != 0x7f80_0000) bits +%= 0x7fff +% ((bits >> 16) & 1);
+                row_dst[c] = @intCast(bits >> 16);
+            }
+        }
+        try owned.append(gpa, buf);
+
+        var out = w;
+        out.buffer = buf;
+        out.tensor.dtype = .bf16;
+        out.tensor.offset = 0;
+        out.tensor.len = n_elems * 2;
+        out.block_fp8 = null;
+        return out;
+    }
 
     pub fn init(gpa: Allocator, ctx: metal.Context, store: *const weights.Store, config_bytes: []const u8) !VisionEncoder {
         var scratch_arena = std.heap.ArenaAllocator.init(gpa);
         defer scratch_arena.deinit();
         const sa = scratch_arena.allocator();
+
+        var owned_list: std.ArrayList(metal.Buffer) = .empty;
+        errdefer {
+            for (owned_list.items) |b| b.deinit();
+            owned_list.deinit(gpa);
+        }
 
         const cfg = try parseConfig(sa, config_bytes);
         const D = cfg.hidden_size;
@@ -658,15 +710,15 @@ pub const VisionEncoder = struct {
         const G = cfg.posemb_grid_size;
         const merge_dim = cfg.adapter_merge_size * cfg.adapter_merge_size * D;
 
-        const patch_emb_w = try store.get("model.visual.backbone.embeddings.patch_embedding.weight", &.{ D, P });
+        const patch_emb_w = try maybeDequantFp8(ctx, gpa, &owned_list, try store.get("model.visual.backbone.embeddings.patch_embedding.weight", &.{ D, P }));
 
         const class_emb = try store.get("model.visual.backbone.embeddings.class_embedding", &.{D});
         const cls_pos_emb = try store.get("model.visual.backbone.embeddings.cls_position_embedding", &.{D});
         const pos_emb = try store.get("model.visual.backbone.embeddings.position_embedding", &.{ G * G, D });
         const ln_pre_w = try store.get("model.visual.backbone.ln_pre.weight", &.{D});
         const ln_pre_b = try store.get("model.visual.backbone.ln_pre.bias", &.{D});
-        const proj_in_w = try store.get("model.visual.proj_in.weight", &.{ cfg.projection_hidden_dim, merge_dim });
-        const proj_out_w = try store.get("model.visual.proj_out.weight", &.{ cfg.text_hidden_size, cfg.projection_hidden_dim });
+        const proj_in_w = try maybeDequantFp8(ctx, gpa, &owned_list, try store.get("model.visual.proj_in.weight", &.{ cfg.projection_hidden_dim, merge_dim }));
+        const proj_out_w = try maybeDequantFp8(ctx, gpa, &owned_list, try store.get("model.visual.proj_out.weight", &.{ cfg.text_hidden_size, cfg.projection_hidden_dim }));
 
         const layers = try gpa.alloc(LayerWeights, cfg.num_hidden_layers);
         errdefer gpa.free(layers);
@@ -679,21 +731,23 @@ pub const VisionEncoder = struct {
                 .ln_2_b = try store.get(try std.fmt.allocPrint(sa, "{s}.ln_2.bias", .{pfx}), &.{D}),
                 .ls_1 = try store.get(try std.fmt.allocPrint(sa, "{s}.ls_1.gamma", .{pfx}), &.{D}),
                 .ls_2 = try store.get(try std.fmt.allocPrint(sa, "{s}.ls_2.gamma", .{pfx}), &.{D}),
-                .q_w = try store.get(try std.fmt.allocPrint(sa, "{s}.self_attn.q_proj.weight", .{pfx}), &.{ D, D }),
+                .q_w = try maybeDequantFp8(ctx, gpa, &owned_list, try store.get(try std.fmt.allocPrint(sa, "{s}.self_attn.q_proj.weight", .{pfx}), &.{ D, D })),
                 .q_b = try store.get(try std.fmt.allocPrint(sa, "{s}.self_attn.q_proj.bias", .{pfx}), &.{D}),
-                .k_w = try store.get(try std.fmt.allocPrint(sa, "{s}.self_attn.k_proj.weight", .{pfx}), &.{ D, D }),
+                .k_w = try maybeDequantFp8(ctx, gpa, &owned_list, try store.get(try std.fmt.allocPrint(sa, "{s}.self_attn.k_proj.weight", .{pfx}), &.{ D, D })),
                 .k_b = try store.get(try std.fmt.allocPrint(sa, "{s}.self_attn.k_proj.bias", .{pfx}), &.{D}),
-                .v_w = try store.get(try std.fmt.allocPrint(sa, "{s}.self_attn.v_proj.weight", .{pfx}), &.{ D, D }),
+                .v_w = try maybeDequantFp8(ctx, gpa, &owned_list, try store.get(try std.fmt.allocPrint(sa, "{s}.self_attn.v_proj.weight", .{pfx}), &.{ D, D })),
                 .v_b = try store.get(try std.fmt.allocPrint(sa, "{s}.self_attn.v_proj.bias", .{pfx}), &.{D}),
-                .out_w = try store.get(try std.fmt.allocPrint(sa, "{s}.self_attn.out_proj.weight", .{pfx}), &.{ D, D }),
+                .out_w = try maybeDequantFp8(ctx, gpa, &owned_list, try store.get(try std.fmt.allocPrint(sa, "{s}.self_attn.out_proj.weight", .{pfx}), &.{ D, D })),
                 .out_b = try store.get(try std.fmt.allocPrint(sa, "{s}.self_attn.out_proj.bias", .{pfx}), &.{D}),
-                .fc_w = try store.get(try std.fmt.allocPrint(sa, "{s}.mlp.c_fc.weight", .{pfx}), &.{ M, D }),
+                .fc_w = try maybeDequantFp8(ctx, gpa, &owned_list, try store.get(try std.fmt.allocPrint(sa, "{s}.mlp.c_fc.weight", .{pfx}), &.{ M, D })),
                 .fc_b = try store.get(try std.fmt.allocPrint(sa, "{s}.mlp.c_fc.bias", .{pfx}), &.{M}),
-                .proj_w = try store.get(try std.fmt.allocPrint(sa, "{s}.mlp.c_proj.weight", .{pfx}), &.{ D, M }),
+                .proj_w = try maybeDequantFp8(ctx, gpa, &owned_list, try store.get(try std.fmt.allocPrint(sa, "{s}.mlp.c_proj.weight", .{pfx}), &.{ D, M })),
                 .proj_b = try store.get(try std.fmt.allocPrint(sa, "{s}.mlp.c_proj.bias", .{pfx}), &.{D}),
             };
         }
 
+        const owned_fp8 = try owned_list.toOwnedSlice(gpa);
+        errdefer gpa.free(owned_fp8);
         const gpu_scratch = try gpa.create(Scratch);
         gpu_scratch.* = .{};
 
@@ -711,12 +765,15 @@ pub const VisionEncoder = struct {
             .layers = layers,
             .proj_in_w = proj_in_w,
             .proj_out_w = proj_out_w,
+            .owned_fp8 = owned_fp8,
         };
     }
 
     pub fn deinit(self: *VisionEncoder) void {
         self.scratch.deinit();
         self.gpa.destroy(self.scratch);
+        for (self.owned_fp8) |b| b.deinit();
+        if (self.owned_fp8.len > 0) self.gpa.free(self.owned_fp8);
         self.gpa.free(self.layers);
     }
 

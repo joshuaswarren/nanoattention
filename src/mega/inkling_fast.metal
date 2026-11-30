@@ -199,18 +199,18 @@ inline void mk_multi_bf16_impl(device const uchar *w, device float *arena, const
     constant MKMat &mat = x.mat[which];
     const uint row = loc * 4u;
     const uint stride = p.n / 4u;
-    device const ushort4 *weights = (device const ushort4 *)(w + mat.w) + ulong(row) * stride;
+    device const packed_ushort4 *weights = (device const packed_ushort4 *)(w + mat.w) + ulong(row) * stride;
     device const float4 *xp = (device const float4 *)(arena + p.x + p.row0 * p.xs);
     float partial[4] = {};
     if constexpr (Wide) {
         const uint wstride = p.n / 8u;
-        device const uint4 *w8 = (device const uint4 *)(w + mat.w) + ulong(row) * wstride;
+        device const packed_uint4 *w8 = (device const packed_uint4 *)(w + mat.w) + ulong(row) * wstride;
         for (uint k = lane; k < wstride; k += 32u) {
             const float4 a0 = xp[2u * k];
             const float4 a1 = xp[2u * k + 1u];
             #pragma unroll
             for (uint j = 0u; j < 4u; ++j) {
-                const uint4 raw = w8[ulong(j) * wstride + k];
+                const uint4 raw = uint4(w8[ulong(j) * wstride + k]);
                 const ushort4 u0(ushort(raw.x), ushort(raw.x >> 16), ushort(raw.y), ushort(raw.y >> 16));
                 const ushort4 u1(ushort(raw.z), ushort(raw.z >> 16), ushort(raw.w), ushort(raw.w >> 16));
                 const float4 b0 = as_type<float4>(uint4(u0) << 16);
@@ -225,7 +225,7 @@ inline void mk_multi_bf16_impl(device const uchar *w, device float *arena, const
             const float4 a = xp[k];
             #pragma unroll
             for (uint j = 0u; j < 4u; ++j) {
-                const float4 b = as_type<float4>(uint4(weights[ulong(j) * stride + k]) << 16);
+                const float4 b = as_type<float4>(uint4(ushort4(weights[ulong(j) * stride + k])) << 16);
                 for (uint i = 0u; i < 4u; ++i) partial[j] = fma(a[i], b[i], partial[j]);
             }
         }
@@ -250,14 +250,14 @@ kernel void mk_multi_bf16_4x1_vec8(device const uchar *w [[buffer(0)]], device f
     mk_multi_bf16_impl<true>(w, arena, x, gid, lane);
 }
 
-// Wide 128-bit single BF16 decode matvec (`n % 256 == 0`, `w.offset % 16 == 0`, `p.x % 4 == 0`).
+// Wide 128-bit single BF16 decode matvec (`n % 256 == 0`, `w.offset % 4 == 0`, `p.x % 4 == 0`).
 kernel void mk_bf16_linear_4x1_vec8(device const uchar *w [[buffer(0)]], device float *arena [[buffer(1)]],
                                     constant MK &p [[buffer(8)]], uint gid [[thread_position_in_grid]],
                                     uint lane [[thread_index_in_simdgroup]]) {
     const uint row = (gid / 32u) * 4u;
     if (row >= p.m) return;
     const uint wstride = p.n / 8u;
-    device const uint4 *weights = (device const uint4 *)(w + p.w) + ulong(row) * wstride;
+    device const packed_uint4 *weights = (device const packed_uint4 *)(w + p.w) + ulong(row) * wstride;
     device const float4 *x = (device const float4 *)(arena + p.x + p.row0 * p.xs);
     float partial[4] = {};
     for (uint k = lane; k < wstride; k += 32u) {
@@ -265,7 +265,7 @@ kernel void mk_bf16_linear_4x1_vec8(device const uchar *w [[buffer(0)]], device 
         const float4 a1 = x[2u * k + 1u];
         #pragma unroll
         for (uint j = 0u; j < 4u; ++j) {
-            const uint4 raw = weights[ulong(j) * wstride + k];
+            const uint4 raw = uint4(weights[ulong(j) * wstride + k]);
             const ushort4 u0(ushort(raw.x), ushort(raw.x >> 16), ushort(raw.y), ushort(raw.y >> 16));
             const ushort4 u1(ushort(raw.z), ushort(raw.z >> 16), ushort(raw.w), ushort(raw.w >> 16));
             const float4 b0 = as_type<float4>(uint4(u0) << 16);
@@ -289,12 +289,12 @@ kernel void mk_bf16_linear_splitk(device const uchar *w [[buffer(0)]], device fl
                                   uint lane [[thread_index_in_simdgroup]]) {
     if (row >= p.m) return;
     const uint stride = p.n / 4u;
-    device const ushort4 *weights = (device const ushort4 *)(w + p.w) + ulong(row) * stride;
+    device const packed_ushort4 *weights = (device const packed_ushort4 *)(w + p.w) + ulong(row) * stride;
     device const float4 *x = (device const float4 *)(arena + p.x + p.row0 * p.xs);
     float acc = 0.0f;
     for (uint k = tid; k < stride; k += INKLING_SPLITK_THREADS) {
         const float4 a = x[k];
-        const float4 b = as_type<float4>(uint4(weights[k]) << 16);
+        const float4 b = as_type<float4>(uint4(ushort4(weights[k])) << 16);
         acc = fma(a.w, b.w, fma(a.z, b.z, fma(a.y, b.y, fma(a.x, b.x, acc))));
     }
     acc = simd_sum(acc);
@@ -314,19 +314,19 @@ inline void mk_bf16_softcap_impl(device const uchar *w, device float *arena, con
     if (row >= p.m) return;
     const uint valid = min(4u, p.m - row);
     const uint stride = p.n / 4u;
-    device const ushort4 *weights = (device const ushort4 *)(w + p.w) + ulong(row) * stride;
+    device const packed_ushort4 *weights = (device const packed_ushort4 *)(w + p.w) + ulong(row) * stride;
     device const float4 *x = (device const float4 *)(arena + p.x + p.row0 * p.xs);
     float partial[4] = {};
     if constexpr (Wide) {
         const uint wstride = p.n / 8u;
-        device const uint4 *w8 = (device const uint4 *)(w + p.w) + ulong(row) * wstride;
+        device const packed_uint4 *w8 = (device const packed_uint4 *)(w + p.w) + ulong(row) * wstride;
         for (uint k = lane; k < wstride; k += 32u) {
             const float4 a0 = x[2u * k];
             const float4 a1 = x[2u * k + 1u];
             #pragma unroll
             for (uint j = 0u; j < 4u; ++j) {
                 if (j < valid) {
-                    const uint4 raw = w8[ulong(j) * wstride + k];
+                    const uint4 raw = uint4(w8[ulong(j) * wstride + k]);
                     const ushort4 u0(ushort(raw.x), ushort(raw.x >> 16), ushort(raw.y), ushort(raw.y >> 16));
                     const ushort4 u1(ushort(raw.z), ushort(raw.z >> 16), ushort(raw.w), ushort(raw.w >> 16));
                     const float4 b0 = as_type<float4>(uint4(u0) << 16);
@@ -343,7 +343,7 @@ inline void mk_bf16_softcap_impl(device const uchar *w, device float *arena, con
             #pragma unroll
             for (uint j = 0u; j < 4u; ++j) {
                 if (j < valid) {
-                    const float4 b = as_type<float4>(uint4(weights[ulong(j) * stride + k]) << 16);
+                    const float4 b = as_type<float4>(uint4(ushort4(weights[ulong(j) * stride + k])) << 16);
                     for (uint i = 0u; i < 4u; ++i) partial[j] = fma(a[i], b[i], partial[j]);
                 }
             }
@@ -385,14 +385,14 @@ inline void mk_bf16_softcap_loopcd_impl(device const uchar *w, device float *are
     float pw[4] = {};
     if constexpr (Wide) {
         const uint wstride = p.n / 8u;
-        device const uint4 *w8 = (device const uint4 *)(w + p.w) + ulong(row) * wstride;
+        device const packed_uint4 *w8 = (device const packed_uint4 *)(w + p.w) + ulong(row) * wstride;
         for (uint k = lane; k < wstride; k += 32u) {
             const float4 as0 = xs[2u * k], as1 = xs[2u * k + 1u];
             const float4 aw0 = xw[2u * k], aw1 = xw[2u * k + 1u];
             #pragma unroll
             for (uint j = 0u; j < 4u; ++j) {
                 if (j < valid) {
-                    const uint4 raw = w8[ulong(j) * wstride + k];
+                    const uint4 raw = uint4(w8[ulong(j) * wstride + k]);
                     const ushort4 u0(ushort(raw.x), ushort(raw.x >> 16), ushort(raw.y), ushort(raw.y >> 16));
                     const ushort4 u1(ushort(raw.z), ushort(raw.z >> 16), ushort(raw.w), ushort(raw.w >> 16));
                     const float4 b0 = as_type<float4>(uint4(u0) << 16);
@@ -405,7 +405,7 @@ inline void mk_bf16_softcap_loopcd_impl(device const uchar *w, device float *are
             }
         }
     } else {
-        device const ushort4 *weights = (device const ushort4 *)(w + p.w) + ulong(row) * stride;
+        device const packed_ushort4 *weights = (device const packed_ushort4 *)(w + p.w) + ulong(row) * stride;
         #pragma unroll 4
         for (uint k = lane; k < stride; k += 32u) {
             const float4 as = xs[k];
@@ -413,7 +413,7 @@ inline void mk_bf16_softcap_loopcd_impl(device const uchar *w, device float *are
             #pragma unroll
             for (uint j = 0u; j < 4u; ++j) {
                 if (j < valid) {
-                    const float4 b = as_type<float4>(uint4(weights[ulong(j) * stride + k]) << 16);
+                    const float4 b = as_type<float4>(uint4(ushort4(weights[ulong(j) * stride + k])) << 16);
                     for (uint i = 0u; i < 4u; ++i) {
                         ps[j] = fma(as[i], b[i], ps[j]);
                         pw[j] = fma(aw[i], b[i], pw[j]);
@@ -478,9 +478,9 @@ inline void mk_bf16_1xR_softcap_loopcd_impl(device const uchar *w, device float 
     float pw[8] = {};
     if constexpr (Wide) {
         const uint wstride = p.n / 8u;
-        device const uint4 *w8 = (device const uint4 *)(w + p.w) + ulong(row) * wstride;
+        device const packed_uint4 *w8 = (device const packed_uint4 *)(w + p.w) + ulong(row) * wstride;
         for (uint k = lane; k < wstride; k += 32u) {
-            const uint4 raw = w8[k];
+            const uint4 raw = uint4(w8[k]);
             const ushort4 u0(ushort(raw.x), ushort(raw.x >> 16), ushort(raw.y), ushort(raw.y >> 16));
             const ushort4 u1(ushort(raw.z), ushort(raw.z >> 16), ushort(raw.w), ushort(raw.w >> 16));
             const float4 b0 = as_type<float4>(uint4(u0) << 16);
@@ -501,10 +501,10 @@ inline void mk_bf16_1xR_softcap_loopcd_impl(device const uchar *w, device float 
         }
     } else {
         const uint stride = p.n / 4u;
-        device const ushort4 *weights = (device const ushort4 *)(w + p.w) + ulong(row) * stride;
+        device const packed_ushort4 *weights = (device const packed_ushort4 *)(w + p.w) + ulong(row) * stride;
         #pragma unroll 4
         for (uint k = lane; k < stride; k += 32u) {
-            const float4 b = as_type<float4>(uint4(weights[k]) << 16);
+            const float4 b = as_type<float4>(uint4(ushort4(weights[k])) << 16);
             #pragma unroll
             for (uint r = 0u; r < 8u; ++r) {
                 if (r < rows) {
@@ -576,16 +576,16 @@ inline void mk_bf16_2xR_core(device const uchar *w, ulong w_off, device float *a
     device const float4 *xbase = (device const float4 *)(arena + x_off + row0 * xs);
     if constexpr (Wide) {
         const uint wstride = n / 8u;
-        device const uint4 *w8 = (device const uint4 *)(w + w_off) + ulong(row) * wstride;
+        device const packed_uint4 *w8 = (device const packed_uint4 *)(w + w_off) + ulong(row) * wstride;
         for (uint k = lane; k < wstride; k += 32u) {
-            const uint4 raw0 = w8[k];
+            const uint4 raw0 = uint4(w8[k]);
             const ushort4 u00(ushort(raw0.x), ushort(raw0.x >> 16), ushort(raw0.y), ushort(raw0.y >> 16));
             const ushort4 u01(ushort(raw0.z), ushort(raw0.z >> 16), ushort(raw0.w), ushort(raw0.w >> 16));
             const float4 b00 = as_type<float4>(uint4(u00) << 16);
             const float4 b01 = as_type<float4>(uint4(u01) << 16);
             float4 b10 = float4(0.0f), b11 = float4(0.0f);
             if (has1) {
-                const uint4 raw1 = w8[wstride + k];
+                const uint4 raw1 = uint4(w8[wstride + k]);
                 const ushort4 u10(ushort(raw1.x), ushort(raw1.x >> 16), ushort(raw1.y), ushort(raw1.y >> 16));
                 const ushort4 u11(ushort(raw1.z), ushort(raw1.z >> 16), ushort(raw1.w), ushort(raw1.w >> 16));
                 b10 = as_type<float4>(uint4(u10) << 16);
@@ -607,10 +607,10 @@ inline void mk_bf16_2xR_core(device const uchar *w, ulong w_off, device float *a
         }
     } else {
         const uint stride = n / 4u;
-        device const ushort4 *w4 = (device const ushort4 *)(w + w_off) + ulong(row) * stride;
+        device const packed_ushort4 *w4 = (device const packed_ushort4 *)(w + w_off) + ulong(row) * stride;
         for (uint k = lane; k < stride; k += 32u) {
-            const float4 b0 = as_type<float4>(uint4(w4[k]) << 16);
-            const float4 b1 = has1 ? as_type<float4>(uint4(w4[stride + k]) << 16) : float4(0.0f);
+            const float4 b0 = as_type<float4>(uint4(ushort4(w4[k])) << 16);
+            const float4 b1 = has1 ? as_type<float4>(uint4(ushort4(w4[stride + k])) << 16) : float4(0.0f);
             #pragma unroll
             for (uint r = 0u; r < 8u; ++r) {
                 if (r < rows) {
@@ -720,10 +720,10 @@ inline void mk_bf16_1xR_vec8_core(device const uchar *w, ulong w_off, device flo
     float acc[8] = {};
     const uint xs4 = xs / 4u;
     const uint wstride = n / 8u;
-    device const uint4 *w8 = (device const uint4 *)(w + w_off) + ulong(row) * wstride;
+    device const packed_uint4 *w8 = (device const packed_uint4 *)(w + w_off) + ulong(row) * wstride;
     device const float4 *xbase = (device const float4 *)(arena + x_off + ulong(row0) * xs);
     for (uint k = lane; k < wstride; k += 32u) {
-        const uint4 raw = w8[k];
+        const uint4 raw = uint4(w8[k]);
         const ushort4 u0(ushort(raw.x), ushort(raw.x >> 16), ushort(raw.y), ushort(raw.y >> 16));
         const ushort4 u1(ushort(raw.z), ushort(raw.z >> 16), ushort(raw.w), ushort(raw.w >> 16));
         const float4 b0 = as_type<float4>(uint4(u0) << 16);
@@ -791,12 +791,12 @@ kernel void mk_bf16_linear_splitk_rows(device const uchar *w [[buffer(0)]], devi
     if (row >= p.m) return;
     const uint stride = p.n / 4u;
     const uint xs4 = p.xs / 4u;
-    device const ushort4 *weights = (device const ushort4 *)(w + p.w) + ulong(row) * stride;
+    device const packed_ushort4 *weights = (device const packed_ushort4 *)(w + p.w) + ulong(row) * stride;
     device const float4 *xbase = (device const float4 *)(arena + p.x + ulong(p.row0) * p.xs);
     float acc[8] = {};
     if (p.rows == 8u) {
         for (uint k = tid; k < stride; k += INKLING_SPLITK_THREADS) {
-            const float4 b = as_type<float4>(uint4(weights[k]) << 16);
+            const float4 b = as_type<float4>(uint4(ushort4(weights[k])) << 16);
             #pragma unroll
             for (uint r = 0u; r < 8u; ++r) {
                 const float4 a = xbase[ulong(r) * xs4 + k];
@@ -805,7 +805,7 @@ kernel void mk_bf16_linear_splitk_rows(device const uchar *w [[buffer(0)]], devi
         }
     } else {
         for (uint k = tid; k < stride; k += INKLING_SPLITK_THREADS) {
-            const float4 b = as_type<float4>(uint4(weights[k]) << 16);
+            const float4 b = as_type<float4>(uint4(ushort4(weights[k])) << 16);
             #pragma unroll
             for (uint r = 0u; r < 8u; ++r) {
                 if (r < p.rows) {
@@ -838,11 +838,11 @@ kernel void mk_bf16_linear_splitk_vec8(device const uchar *w [[buffer(0)]], devi
                                        uint lane [[thread_index_in_simdgroup]]) {
     if (row >= p.m) return;
     const uint wstride = p.n / 8u;
-    device const uint4 *weights = (device const uint4 *)(w + p.w) + ulong(row) * wstride;
+    device const packed_uint4 *weights = (device const packed_uint4 *)(w + p.w) + ulong(row) * wstride;
     device const float4 *x = (device const float4 *)(arena + p.x + p.row0 * p.xs);
     float acc = 0.0f;
     for (uint k = tid; k < wstride; k += INKLING_SPLITK_THREADS) {
-        const uint4 raw = weights[k];
+        const uint4 raw = uint4(weights[k]);
         const ushort4 u0(ushort(raw.x), ushort(raw.x >> 16), ushort(raw.y), ushort(raw.y >> 16));
         const ushort4 u1(ushort(raw.z), ushort(raw.z >> 16), ushort(raw.w), ushort(raw.w >> 16));
         const float4 b0 = as_type<float4>(uint4(u0) << 16);
@@ -870,12 +870,12 @@ kernel void mk_bf16_linear_splitk_rows_vec8(device const uchar *w [[buffer(0)]],
     if (row >= p.m) return;
     const uint wstride = p.n / 8u;
     const uint xs4 = p.xs / 4u;
-    device const uint4 *weights = (device const uint4 *)(w + p.w) + ulong(row) * wstride;
+    device const packed_uint4 *weights = (device const packed_uint4 *)(w + p.w) + ulong(row) * wstride;
     device const float4 *xbase = (device const float4 *)(arena + p.x + ulong(p.row0) * p.xs);
     float acc[8] = {};
     if (p.rows == 8u) {
         for (uint k = tid; k < wstride; k += INKLING_SPLITK_THREADS) {
-            const uint4 raw = weights[k];
+            const uint4 raw = uint4(weights[k]);
             const ushort4 u0(ushort(raw.x), ushort(raw.x >> 16), ushort(raw.y), ushort(raw.y >> 16));
             const ushort4 u1(ushort(raw.z), ushort(raw.z >> 16), ushort(raw.w), ushort(raw.w >> 16));
             const float4 b0 = as_type<float4>(uint4(u0) << 16);
@@ -890,7 +890,7 @@ kernel void mk_bf16_linear_splitk_rows_vec8(device const uchar *w [[buffer(0)]],
         }
     } else {
         for (uint k = tid; k < wstride; k += INKLING_SPLITK_THREADS) {
-            const uint4 raw = weights[k];
+            const uint4 raw = uint4(weights[k]);
             const ushort4 u0(ushort(raw.x), ushort(raw.x >> 16), ushort(raw.y), ushort(raw.y >> 16));
             const ushort4 u1(ushort(raw.z), ushort(raw.z >> 16), ushort(raw.w), ushort(raw.w >> 16));
             const float4 b0 = as_type<float4>(uint4(u0) << 16);
@@ -1268,8 +1268,8 @@ kernel void mk_bf16_mma_m8n32_softcap_dual_direct(device const uchar *w [[buffer
 constant uint MK_INKLING_ROUND_RES = 64u;
 
 inline float4 mk_fast_load4(device const uchar *base, ulong offset, uint dtype, uint idx4) {
-    if (dtype == 0u) return ((device const float4 *)(base + offset))[idx4];
-    const ushort4 h = ((device const ushort4 *)(base + offset))[idx4];
+    if (dtype == 0u) return float4(((device const packed_float4 *)(base + offset))[idx4]);
+    const ushort4 h = ushort4(((device const packed_ushort4 *)(base + offset))[idx4]);
     if (dtype == 1u) return float4(as_type<half4>(h));
     return as_type<float4>(uint4(h) << 16);
 }
@@ -1283,7 +1283,7 @@ inline void mk_depth_reg_impl(device float *arena, device const uchar *query, de
     const uint row = p.row0 + group;
     const uint d4 = tid;
     const bool active = d4 * 4u < p.n;
-    const float4 q = active ? *((const device float4 *)(query + p.w) + d4) : float4(0.0f);
+    const float4 q = active ? float4(((const device packed_float4 *)(query + p.w))[d4]) : float4(0.0f);
     float4 vs[8];
     for (uint c = 0u; c < p.heads; ++c) {
         const float4 vc = active

@@ -13,6 +13,8 @@ const io = @import("io.zig"); // decode climb 2
 // climb 2, exact prefill
 const exact2 = @import("exact2.zig");
 const inkling_plan = @import("inkling_plan.zig");
+const exl3 = @import("exl3.zig");
+const gearbox = @import("gearbox.zig");
 
 pub fn bindWeight(store: *const weights.Store, spec: ir.Weight) !weights.Weight {
     if (spec.raw_dtype) |dtype| {
@@ -251,6 +253,12 @@ pub const Engine = struct {
     x2att_stride: u32 = 0,
     x2att_rows: u32 = 0,
     expert_tiles: ?[2]metal.Buffer = null,
+    exl3_layers: []?exl3.LayerBank = &.{},
+    exl3_scratch: ?metal.Buffer = null,
+    exl3_meta: ?metal.Buffer = null,
+    exl3_meta_key: ?Exl3MetaKey = null,
+    exl3_tile_rows: u32 = 0,
+    hw: gearbox.HardwareProfile = .{},
     relative_parts: ?metal.Buffer = null,
     /// knobs.relative_stripes: per state, the 16-bit mirror of a K or V cache the
     /// striped attention reads (written with every store), and its stripe records.
@@ -265,6 +273,15 @@ pub const Engine = struct {
     lsa_block_counts: ?[]metal.Buffer = null,
     lsa_slot_valid: ?[]?LsaSlotKey = null,
     lsa_layout: LsaScratchLayout = .{},
+    const Exl3MetaKey = struct {
+        routes_off: u32,
+        routes_stride: u32,
+        row0: u32,
+        rows: u32,
+        experts: u32,
+        top_k: u32,
+        down_n_tiles: u32,
+    };
     const LsaSlotKey = struct {
         row0: u32,
         rows: u32,
@@ -433,12 +450,18 @@ pub const Engine = struct {
         const info = try gpa.alloc(plan.WeightInfo, bound.len);
         defer gpa.free(info);
         for (bound, info) |w, *f| {
-            const same = if (w.quant) |q| q.scales.handle == w.buffer.handle and q.biases.handle == w.buffer.handle else true;
+            const same = if (w.quant) |q|
+                q.scales.handle == w.buffer.handle and q.biases.handle == w.buffer.handle
+            else if (w.block_fp8) |bf|
+                bf.scales.handle == w.buffer.handle
+            else
+                true;
             f.* = .{
                 .q4 = w.tensor.shape.len == 2 and q4Fast(w, @intCast(w.tensor.shape[1])),
                 .buffer = if (same) @intFromPtr(w.buffer.handle) else 0,
                 .group = if (w.quant) |q| q.group_size else 0,
-                .dense = w.quant == null and w.tensor.dtype.isFloat(),
+                .dense = (w.quant == null and w.tensor.dtype.isFloat()) or w.block_fp8 != null,
+                .block_fp8 = w.block_fp8 != null,
             };
         }
         // prefill-mlx (knob head_trim): rows without logits stop after the last op that
@@ -503,7 +526,10 @@ pub const Engine = struct {
         errdefer if (partials) |b| b.deinit();
         const splitk: ?metal.Buffer = if (knobs.mlx_linear) try ctx.alloc(mlx_splitk_words) else null;
         errdefer if (splitk) |b| b.deinit();
-        const splitk_mma: ?metal.Buffer = if (knobs.bf16_verify_mma) try ctx.alloc(8 * 8 * 4096) else null;
+        const has_nvfp4 = for (bound) |bw| {
+            if (bw.nvfp4 != null) break true;
+        } else false;
+        const splitk_mma: ?metal.Buffer = if (knobs.bf16_verify_mma or has_nvfp4) try ctx.alloc(8 * 8 * 4096) else null;
         errdefer if (splitk_mma) |b| b.deinit();
         // decode climb 2 (knob d2_gate): the packed token word needs vocab <= d2_max_vocab.
         const d2_gate_buf: ?metal.Buffer = if (knobs.d2_gate and program.meta.vocab <= inkling_plan.d2_max_vocab and d2GateSafe(program, batch, context)) try ctx.alloc(16) else null;
@@ -556,12 +582,12 @@ pub const Engine = struct {
             for (program.ops) |op| switch (op) {
                 // After the lists: 32 segment counts an expert (knobs.expert_lists_split, MK_LIST_SEGS),
                 // or compact tile table (expert_off + tile_count + sorted_routes + tileE + tileR).
-                .expert_gate_up => |e| {
+                .expert_gate_up => |e| if (e.bank.exl3_layer == null) {
                     const pairs = @as(usize, tile_rows) * e.top_k;
                     const compact = @as(usize, e.experts) + 3 + pairs + 4 * inkling_plan.moeMaxTiles(e.experts, @intCast(pairs));
                     lists = @max(lists, @max(@as(usize, e.experts) * (pairs + 1 + list_segments), compact));
                 },
-                .expert_down => |e| {
+                .expert_down => |e| if (e.bank.exl3_layer == null) {
                     const pairs = @as(usize, tile_rows) * e.top_k;
                     const compact = @as(usize, e.experts) + 3 + pairs + 4 * inkling_plan.moeMaxTiles(e.experts, @intCast(pairs));
                     lists = @max(lists, @max(@as(usize, e.experts) * (pairs + 1 + list_segments), compact));
@@ -885,6 +911,88 @@ pub const Engine = struct {
                 }
             }
         }
+        const hw = gearbox.HardwareProfile.fromDeviceInfo(ctx.deviceInfo());
+        var exl3_layers: []?exl3.LayerBank = &.{};
+        var exl3_scratch: ?metal.Buffer = null;
+        var exl3_meta: ?metal.Buffer = null;
+        var exl3_tile_rows: u32 = 0;
+        errdefer {
+            if (exl3_meta) |b| b.deinit();
+            if (exl3_scratch) |b| b.deinit();
+            for (exl3_layers) |*entry| if (entry.*) |*b| b.deinit();
+            if (exl3_layers.len > 0) gpa.free(exl3_layers);
+        }
+        {
+            var has_exl3_moe = false;
+            var has_exl3_dense = false;
+            var max_layer: u32 = 0;
+            var max_experts: u32 = 0;
+            var max_top_k: u32 = 0;
+            var max_h: u32 = 0;
+            var max_i: u32 = 0;
+            var max_dense_k: u32 = 0;
+            var max_dense_n: u32 = 0;
+            for (program.ops) |op| switch (op) {
+                .expert_gate_up => |e| if (e.bank.exl3_layer) |layer| {
+                    has_exl3_moe = true;
+                    max_layer = @max(max_layer, layer);
+                    max_experts = @max(max_experts, e.experts);
+                    max_top_k = @max(max_top_k, e.top_k);
+                    max_h = @max(max_h, e.x.width);
+                    max_i = @max(max_i, e.out.width / e.top_k);
+                },
+                .expert_down => |e| if (e.bank.exl3_layer) |layer| {
+                    has_exl3_moe = true;
+                    max_layer = @max(max_layer, layer);
+                    max_experts = @max(max_experts, e.experts);
+                    max_top_k = @max(max_top_k, e.top_k);
+                    max_h = @max(max_h, e.out.width);
+                    max_i = @max(max_i, e.x.width / e.top_k);
+                },
+                .linear => |l| if (bound[l.w].exl3) |ex| {
+                    has_exl3_dense = true;
+                    max_dense_k = @max(max_dense_k, ex.k);
+                    max_dense_n = @max(max_dense_n, ex.n);
+                },
+                else => {},
+            };
+            var any_unshared_gu = false;
+            if (has_exl3_moe) {
+                exl3_layers = try gpa.alloc(?exl3.LayerBank, @as(usize, max_layer) + 1);
+                @memset(exl3_layers, null);
+                for (program.ops) |op| switch (op) {
+                    .expert_gate_up => |e| if (e.bank.exl3_layer) |layer| {
+                        if (exl3_layers[layer] == null) {
+                            exl3_layers[layer] = try exl3.bindLayer(ctx, store, layer, e.experts, e.x.width, e.out.width / e.top_k);
+                        }
+                    },
+                    .expert_down => |e| if (e.bank.exl3_layer) |layer| {
+                        if (exl3_layers[layer] == null) {
+                            exl3_layers[layer] = try exl3.bindLayer(ctx, store, layer, e.experts, e.out.width, e.x.width / e.top_k);
+                        }
+                    },
+                    else => {},
+                };
+                for (exl3_layers) |entry| if (entry) |b| {
+                    if (!b.gate_suh_shared or !b.up_suh_shared) any_unshared_gu = true;
+                };
+            }
+            if (has_exl3_moe or has_exl3_dense) {
+                exl3_tile_rows = @min(batch, 512);
+                const max_slots: usize = if (has_exl3_moe) @as(usize, exl3_tile_rows) * max_top_k else 0;
+                const rot_gu_words: usize = if (has_exl3_moe) (if (any_unshared_gu) max_slots * max_h else @as(usize, exl3_tile_rows) * max_h) else 0;
+                const rot_down_words: usize = if (has_exl3_moe) (max_slots * max_i + 1) / 2 else 0;
+                const rot_max_moe: usize = @max(rot_gu_words, rot_down_words);
+                const raw_base_moe: usize = ((rot_max_moe + 63) / 64) * 64;
+                const raw_moe: usize = if (has_exl3_moe) @max(2 * max_slots * max_i, max_slots * max_h) else 0;
+                const moe_words: usize = if (has_exl3_moe) raw_base_moe + raw_moe else 0;
+                const rot_dense_words: usize = (@as(usize, exl3_tile_rows) * max_dense_k + 1) / 2;
+                const raw_base_dense: usize = ((rot_dense_words + 63) / 64) * 64;
+                const dense_words: usize = if (has_exl3_dense) raw_base_dense + @as(usize, exl3_tile_rows) * max_dense_n else 0;
+                exl3_scratch = try ctx.alloc(@max(@max(moe_words, dense_words), 1));
+                if (has_exl3_moe) exl3_meta = try ctx.alloc(16 + 4 * max_slots + 16);
+            }
+        }
         return .{
             .gpa = gpa,
             .program = program,
@@ -919,6 +1027,11 @@ pub const Engine = struct {
             .x2att_stride = x2att_stride,
             .x2att_rows = x2att_rows,
             .expert_tiles = expert_tiles,
+            .exl3_layers = exl3_layers,
+            .exl3_scratch = exl3_scratch,
+            .exl3_meta = exl3_meta,
+            .exl3_tile_rows = exl3_tile_rows,
+            .hw = hw,
             .relative_parts = relative_parts,
             .relative_half = relative_half,
             .stripe_parts = stripe_parts,
@@ -973,6 +1086,10 @@ pub const Engine = struct {
         if (self.x2prep) |b| b.deinit();
         if (self.x2att) |bs| for (bs) |b| b.deinit();
         if (self.expert_tiles) |bs| for (bs) |b| b.deinit();
+        if (self.exl3_meta) |b| b.deinit();
+        if (self.exl3_scratch) |b| b.deinit();
+        for (self.exl3_layers) |*entry| if (entry.*) |*b| b.deinit();
+        if (self.exl3_layers.len > 0) self.gpa.free(self.exl3_layers);
         if (self.relative_parts) |b| b.deinit();
         if (self.relative_half) |hs| {
             for (hs) |h| if (h) |b| b.deinit();
@@ -1197,6 +1314,7 @@ pub const Engine = struct {
         self.x2_key = null; // climb 2, exact prefill
         self.expert_routes = null;
         self.expert_up_bf16 = null;
+        self.exl3_meta_key = null;
         self.bias16 = null;
         self.inline_bias = null;
         self.force_barrier = false;
@@ -1276,6 +1394,7 @@ pub const Engine = struct {
                     else => {
                         self.expert_routes = null;
                         self.expert_up_bf16 = null;
+                        self.exl3_meta_key = null;
                         try encodeFused(self, step, row0, T - row0);
                     },
                 }
@@ -1535,10 +1654,14 @@ pub const Engine = struct {
             p.bdtype = q.bias_dtype;
             p.bits = q.bits;
             p.group = q.group_size;
+        } else if (w.block_fp8) |bf| {
+            p.s = bf.scale_offset;
+            p.sdtype = bf.scale_dtype;
+            p.group = bf.row_block;
         }
     }
     fn quantBuffers(w: weights.Weight) [3]metal.Buffer {
-        return if (w.quant) |q| .{ w.buffer, q.scales, q.biases } else .{ w.buffer, w.buffer, w.buffer };
+        return if (w.quant) |q| .{ w.buffer, q.scales, q.biases } else if (w.block_fp8) |bf| .{ w.buffer, bf.scales, w.buffer } else .{ w.buffer, w.buffer, w.buffer };
     }
 
     // ---- prefill objective (prefill search) ----
@@ -1587,6 +1710,11 @@ pub const Engine = struct {
         const d_k = ed.x.width / ed.top_k;
         const d_n = ed.out.width;
         if (d_k != u_n or u_n % 4 != 0 or u_o.off % 4 != 0 or u_o.stride % 4 != 0) return false;
+        if (eu.bank.exl3_layer != null or ed.bank.exl3_layer != null) {
+            return eu.bank.exl3_layer != null and ed.bank.exl3_layer == eu.bank.exl3_layer and
+                self.exl3_scratch != null and rows <= self.exl3_tile_rows and
+                u_k % 128 == 0 and u_n % 128 == 0 and d_n % 128 == 0;
+        }
         const u_w = self.bound[eu.bank.payload];
         const d_w = self.bound[ed.bank.payload];
         const u_nvfp4 = eu.bank.amax != null;
@@ -1771,7 +1899,362 @@ pub const Engine = struct {
         return if (knobs.expert_mlx_scale) 512 else 128;
     }
 
+    fn exl3DecKernel(bits: u16) [:0]const u8 {
+        return switch (bits) {
+            2 => "mk_exl3_dec1_16_k2",
+            3 => "mk_exl3_dec1_16_k3",
+            else => "mk_exl3_dec1_16_any",
+        };
+    }
+
+    fn exl3GroupedKernel(rows: u32, bits: u16) [:0]const u8 {
+        if (rows <= 8) return switch (bits) {
+            2 => "mk_exl3_grouped_mma_m8_k2",
+            3 => "mk_exl3_grouped_mma_m8_k3",
+            else => "mk_exl3_grouped_mma_m8_any",
+        };
+        return switch (bits) {
+            2 => "mk_exl3_grouped_mma_m16_k2",
+            3 => "mk_exl3_grouped_mma_m16_k3",
+            else => "mk_exl3_grouped_mma_m16_any",
+        };
+    }
+
+    fn exl3DenseKernel(rows: u32, bits: u16) [:0]const u8 {
+        if (rows <= 8) return switch (bits) {
+            2 => "mk_exl3_dense_mma_m8_k2",
+            3 => "mk_exl3_dense_mma_m8_k3",
+            else => "mk_exl3_dense_mma_m8_any",
+        };
+        return switch (bits) {
+            2 => "mk_exl3_dense_mma_m16_k2",
+            3 => "mk_exl3_dense_mma_m16_k3",
+            else => "mk_exl3_dense_mma_m16_any",
+        };
+    }
+
+    fn exl3DenseLinear(self: *Engine, w: weights.Weight, ex: weights.Exl3Matrix, p: *const gpu.Params, input_bf16: bool) !void {
+        const scratch = self.exl3_scratch.?;
+        const tile_rows = if (self.exl3_tile_rows != 0) self.exl3_tile_rows else 512;
+        self.ctx.nano_dispatch_flags = null;
+        self.force_barrier = true;
+
+        var off: u32 = 0;
+        while (off < p.rows) : (off += tile_rows) {
+            const r_chunk = @min(tile_rows, p.rows - off);
+            const row0_chunk = p.row0 + off;
+            const rot_words: usize = (@as(usize, r_chunk) * ex.k + 1) / 2;
+            const raw_off: u32 = @intCast(((rot_words + 63) / 64) * 64);
+
+            var hp: gpu.Exl3Params = .{
+                .shared_suh_a = ex.suh_offset,
+                .rows = r_chunk,
+                .row0 = row0_chunk,
+                .x = p.x,
+                .xs = p.xs,
+                .aux = 0,
+                .k = ex.k,
+                .flags = gpu.exl3_flag_shared_a | (if (input_bf16) gpu.exl3_flag_input_bf16 else 0),
+            };
+            const h_simds: usize = @as(usize, r_chunk) * (ex.k / 128);
+            try gpu.dispatch(self.ctx, "mk_exl3_hoist_h128", &.{ self.arena, ex.suh, scratch }, &hp, ((h_simds + 3) / 4) * 128, 128);
+
+            var mp: gpu.Exl3Params = .{
+                .shared_suh_a = ex.trellis_offset,
+                .rows = r_chunk,
+                .y = raw_off,
+                .aux = 0,
+                .aux_s = ex.tile_k_stride,
+                .aux2_s = ex.codebook,
+                .k = ex.k,
+                .n = ex.n,
+                .bits = ex.bits,
+            };
+            const n_tiles: usize = ex.n / 16;
+            const groups: usize = if (r_chunk <= 8) n_tiles else ((@as(usize, r_chunk) + 15) / 16) * n_tiles;
+            try gpu.dispatch(self.ctx, exl3DenseKernel(r_chunk, ex.bits), &.{ w.buffer, scratch }, &mp, groups * 128, 128);
+
+            var ep: gpu.Exl3Params = .{
+                .shared_suh_b = ex.svh_offset,
+                .rows = r_chunk,
+                .row0 = row0_chunk,
+                .y = p.y,
+                .ys = p.ys,
+                .aux = raw_off,
+                .n = ex.n,
+                .flags = if ((p.flags & gpu.flag_round_out) != 0) gpu.exl3_flag_round_bf16 else 0,
+            };
+            const e_simds: usize = @as(usize, r_chunk) * (ex.n / 128);
+            try gpu.dispatch(self.ctx, "mk_exl3_dense_epilogue_h128", &.{ ex.svh, scratch, self.arena }, &ep, ((e_simds + 3) / 4) * 128, 128);
+        }
+    }
+
+    fn exl3ExpertProjection(self: *Engine, bank: ir.PackedProjection, x: ir.View, routes: ir.View, out: ir.View, p: *gpu.ExpertParams, down: bool, input_bf16: bool) !void {
+        const tile_rows = if (self.exl3_tile_rows != 0) self.exl3_tile_rows else 512;
+        if (p.rows > tile_rows) {
+            const row0 = p.row0;
+            const rows = p.rows;
+            var off: u32 = 0;
+            while (off < rows) : (off += tile_rows) {
+                p.row0 = row0 + off;
+                p.rows = @min(tile_rows, rows - off);
+                try self.exl3ExpertProjection(bank, x, routes, out, p, down, input_bf16);
+            }
+            p.row0 = row0;
+            p.rows = rows;
+            return;
+        }
+        self.ctx.nano_dispatch_flags = null;
+        self.expert_routes = null;
+
+        const layer = self.exl3_layers[bank.exl3_layer.?].?;
+        const scratch = self.exl3_scratch.?;
+        const meta = self.exl3_meta.?;
+        const xv = self.words(x);
+        const rv = self.words(routes);
+        const ov = self.words(out);
+        const rows = p.rows;
+        const slots = rows * p.top_k;
+        const base_flags: u32 = (if (p.round_bf16 != 0) gpu.exl3_flag_round_bf16 else 0) |
+            (if (input_bf16) gpu.exl3_flag_input_bf16 else 0);
+
+        if (!down) {
+            const shared_gu = layer.gate_suh_shared and layer.up_suh_shared;
+            const rot_a_half: u32 = 0;
+            const rot_b_half: u32 = (if (shared_gu) rows else slots) * p.k;
+            const rot_gu_words: usize = (@as(usize, rot_b_half) * 2 + 1) / 2;
+            const rot_down_words: usize = (@as(usize, slots) * p.n + 1) / 2;
+            const raw_off: u32 = @intCast(((@max(rot_gu_words, rot_down_words) + 63) / 64) * 64);
+            const raw_g: u32 = raw_off;
+            const raw_u: u32 = raw_off + slots * p.n;
+
+            if (shared_gu) {
+                var ep: gpu.Exl3Params = .{
+                    .shared_suh_a = layer.shared_gate_suh_off,
+                    .shared_suh_b = layer.shared_up_suh_off,
+                    .rows = rows,
+                    .row0 = p.row0,
+                    .x = xv.off,
+                    .xs = xv.stride,
+                    .aux = rot_a_half,
+                    .aux2 = rot_b_half,
+                    .k = p.k,
+                    .flags = base_flags | gpu.exl3_flag_shared_a | gpu.exl3_flag_shared_b,
+                };
+                const simds: usize = @as(usize, rows) * (p.k / 128);
+                try gpu.dispatch(self.ctx, "mk_exl3_hoist_h128", &.{ self.arena, layer.shard_buf, scratch }, &ep, ((simds + 3) / 4) * 128, 128);
+            } else {
+                for ([_]struct { descs: metal.Buffer, aux: u32 }{
+                    .{ .descs = layer.gate_descs, .aux = rot_a_half },
+                    .{ .descs = layer.up_descs, .aux = rot_b_half },
+                }) |proj| {
+                    var ep: gpu.Exl3Params = .{
+                        .rows = rows,
+                        .row0 = p.row0,
+                        .x = xv.off,
+                        .xs = xv.stride,
+                        .routes = rv.off,
+                        .rs = rv.stride,
+                        .aux = proj.aux,
+                        .k = p.k,
+                        .experts = p.experts,
+                        .top_k = p.top_k,
+                        .flags = base_flags | gpu.exl3_flag_x_by_row,
+                    };
+                    const simds: usize = @as(usize, slots) * (p.k / 128);
+                    try gpu.dispatch(self.ctx, "mk_exl3_rotate_in_pairs", &.{ self.arena, layer.shard_buf, proj.descs, scratch }, &ep, ((simds + 3) / 4) * 128, 128);
+                }
+            }
+
+            if (rows >= 2) {
+                var bg: gpu.Exl3Params = .{
+                    .rows = rows,
+                    .row0 = p.row0,
+                    .routes = rv.off,
+                    .rs = rv.stride,
+                    .aux = p.n / 16,
+                    .aux2 = p.k / 16,
+                    .experts = p.experts,
+                    .top_k = p.top_k,
+                };
+                try gpu.dispatch(self.ctx, "mk_exl3_build_groups", &.{ self.arena, meta }, &bg, 128, 128);
+                self.exl3_meta_key = .{
+                    .routes_off = rv.off,
+                    .routes_stride = rv.stride,
+                    .row0 = p.row0,
+                    .rows = rows,
+                    .experts = p.experts,
+                    .top_k = p.top_k,
+                    .down_n_tiles = p.k / 16,
+                };
+            }
+
+            const n_tiles: usize = p.n / 16;
+            const shared_flags: u32 = if (shared_gu) (gpu.exl3_flag_shared_a | gpu.exl3_flag_shared_b) else 0;
+            if (layer.gate_bits == layer.up_bits) {
+                var mp: gpu.Exl3Params = .{
+                    .rows = rows,
+                    .row0 = p.row0,
+                    .routes = rv.off,
+                    .rs = rv.stride,
+                    .y = raw_g,
+                    .ys = raw_u,
+                    .aux = rot_a_half,
+                    .aux2 = rot_b_half,
+                    .k = p.k,
+                    .n = p.n,
+                    .experts = p.experts,
+                    .top_k = p.top_k,
+                    .flags = shared_flags | gpu.exl3_flag_dual_proj,
+                    .num_active = slots,
+                };
+                if (rows == 1) {
+                    const groups = @as(usize, p.top_k) * n_tiles * 2;
+                    try gpu.dispatch(self.ctx, exl3DecKernel(layer.gate_bits), &.{ self.arena, layer.shard_buf, layer.gate_descs, layer.up_descs, scratch }, &mp, groups * 128, 128);
+                } else {
+                    try gpu.dispatchIndirect(self.ctx, exl3GroupedKernel(rows, layer.gate_bits), &.{ layer.shard_buf, layer.gate_descs, layer.up_descs, scratch, meta }, &mp, meta, 16, 128);
+                }
+            } else {
+                const one_shared: u32 = if (shared_gu) gpu.exl3_flag_shared_a else 0;
+                for ([_]struct { descs: metal.Buffer, aux: u32, raw: u32, bits: u16 }{
+                    .{ .descs = layer.gate_descs, .aux = rot_a_half, .raw = raw_g, .bits = layer.gate_bits },
+                    .{ .descs = layer.up_descs, .aux = rot_b_half, .raw = raw_u, .bits = layer.up_bits },
+                }) |proj| {
+                    var mp: gpu.Exl3Params = .{
+                        .rows = rows,
+                        .row0 = p.row0,
+                        .routes = rv.off,
+                        .rs = rv.stride,
+                        .y = proj.raw,
+                        .aux = proj.aux,
+                        .k = p.k,
+                        .n = p.n,
+                        .experts = p.experts,
+                        .top_k = p.top_k,
+                        .flags = one_shared,
+                        .num_active = slots,
+                    };
+                    if (rows == 1) {
+                        const groups = @as(usize, p.top_k) * n_tiles;
+                        try gpu.dispatch(self.ctx, exl3DecKernel(proj.bits), &.{ self.arena, layer.shard_buf, proj.descs, proj.descs, scratch }, &mp, groups * 128, 128);
+                    } else {
+                        try gpu.dispatchIndirect(self.ctx, exl3GroupedKernel(rows, proj.bits), &.{ layer.shard_buf, proj.descs, proj.descs, scratch, meta }, &mp, meta, 48, 128);
+                    }
+                }
+            }
+
+            const fuse_down = self.expert_bf16_out;
+            var sep: gpu.Exl3Params = .{
+                .rows = rows,
+                .row0 = p.row0,
+                .routes = rv.off,
+                .rs = rv.stride,
+                .y = if (fuse_down) 0 else ov.off,
+                .ys = ov.stride,
+                .aux = raw_g,
+                .aux2 = raw_u,
+                .n = p.n,
+                .experts = p.experts,
+                .top_k = p.top_k,
+                .flags = base_flags | (if (fuse_down) gpu.exl3_flag_fuse_down_rot else 0),
+                .gate_cap = p.gate_cap,
+                .up_cap = p.up_cap,
+            };
+            const s_simds: usize = @as(usize, slots) * (p.n / 128);
+            try gpu.dispatch(self.ctx, "mk_exl3_swiglu_rot", &.{ self.arena, layer.shard_buf, layer.gate_descs, layer.up_descs, layer.down_descs, scratch }, &sep, ((s_simds + 3) / 4) * 128, 128);
+        } else {
+            const rot_down_words: usize = (@as(usize, slots) * p.k + 1) / 2;
+            const raw_d: u32 = @intCast(((rot_down_words + 63) / 64) * 64);
+            if (!self.expert_bf16_in) {
+                var ep: gpu.Exl3Params = .{
+                    .rows = rows,
+                    .row0 = p.row0,
+                    .x = xv.off,
+                    .xs = xv.stride,
+                    .routes = rv.off,
+                    .rs = rv.stride,
+                    .aux = 0,
+                    .k = p.k,
+                    .experts = p.experts,
+                    .top_k = p.top_k,
+                    .flags = base_flags,
+                };
+                const simds: usize = @as(usize, slots) * (p.k / 128);
+                try gpu.dispatch(self.ctx, "mk_exl3_rotate_in_pairs", &.{ self.arena, layer.shard_buf, layer.down_descs, scratch }, &ep, ((simds + 3) / 4) * 128, 128);
+            }
+
+            if (rows >= 2) {
+                const want_key: Exl3MetaKey = .{
+                    .routes_off = rv.off,
+                    .routes_stride = rv.stride,
+                    .row0 = p.row0,
+                    .rows = rows,
+                    .experts = p.experts,
+                    .top_k = p.top_k,
+                    .down_n_tiles = p.n / 16,
+                };
+                if (self.exl3_meta_key == null or !std.meta.eql(self.exl3_meta_key.?, want_key)) {
+                    var bg: gpu.Exl3Params = .{
+                        .rows = rows,
+                        .row0 = p.row0,
+                        .routes = rv.off,
+                        .rs = rv.stride,
+                        .aux = p.k / 16,
+                        .aux2 = p.n / 16,
+                        .experts = p.experts,
+                        .top_k = p.top_k,
+                    };
+                    try gpu.dispatch(self.ctx, "mk_exl3_build_groups", &.{ self.arena, meta }, &bg, 128, 128);
+                    self.exl3_meta_key = want_key;
+                }
+            }
+
+            const n_tiles: usize = p.n / 16;
+            var mp: gpu.Exl3Params = .{
+                .rows = rows,
+                .row0 = p.row0,
+                .routes = rv.off,
+                .rs = rv.stride,
+                .y = raw_d,
+                .aux = 0,
+                .k = p.k,
+                .n = p.n,
+                .experts = p.experts,
+                .top_k = p.top_k,
+                .flags = 0,
+                .num_active = slots,
+            };
+            if (rows == 1) {
+                const groups = @as(usize, p.top_k) * n_tiles;
+                try gpu.dispatch(self.ctx, exl3DecKernel(layer.down_bits), &.{ self.arena, layer.shard_buf, layer.down_descs, layer.down_descs, scratch }, &mp, groups * 128, 128);
+            } else {
+                try gpu.dispatchIndirect(self.ctx, exl3GroupedKernel(rows, layer.down_bits), &.{ layer.shard_buf, layer.down_descs, layer.down_descs, scratch, meta }, &mp, meta, 32, 128);
+            }
+
+            var dep: gpu.Exl3Params = .{
+                .rows = rows,
+                .row0 = p.row0,
+                .routes = rv.off,
+                .rs = rv.stride,
+                .y = ov.off,
+                .ys = ov.stride,
+                .aux = raw_d,
+                .n = p.n,
+                .experts = p.experts,
+                .top_k = p.top_k,
+                .flags = base_flags,
+            };
+            const d_simds: usize = @as(usize, rows) * (p.n / 128);
+            try gpu.dispatch(self.ctx, "mk_exl3_down_combine", &.{ self.arena, layer.shard_buf, layer.down_descs, scratch }, &dep, ((d_simds + 3) / 4) * 128, 128);
+        }
+        self.force_barrier = true;
+    }
+
     fn expertProjection(self: *Engine, kernel: [:0]const u8, bank: ir.PackedProjection, x: ir.View, routes: ir.View, out: ir.View, p: *gpu.ExpertParams, count: usize, input_bf16: bool) !void {
+        const down = std.mem.eql(u8, kernel, "mk_expert_down");
+        if (bank.exl3_layer != null) {
+            return self.exl3ExpertProjection(bank, x, routes, out, p, down, input_bf16);
+        }
         // More rows than the route lists and partial sums hold: a tile of rows at a time.
         const tile_rows = expertTileRows(self.knobs);
         if (self.expert_tiles != null and p.rows > tile_rows) {
@@ -1815,7 +2298,6 @@ pub const Engine = struct {
             denominator = d.buffer;
         }
         const buffers = &.{ self.arena, w.buffer, scales.buffer, amax, denominator };
-        const down = std.mem.eql(u8, kernel, "mk_expert_down");
         const projection_rows = p.n * @as(u32, if (down) 1 else 2);
         if (self.expert_tiles != null and p.rows >= 2 and p.rows <= 8 and self.knobs.expert_nvfp4_fast and
             self.knobs.expert_compact_tiles and p.experts <= 512 and p.top_k <= 8 and
@@ -1966,6 +2448,9 @@ pub const Engine = struct {
             self.expert_routes = null;
             self.expert_up_bf16 = null;
         }
+        if (op != .expert_gate_up and op != .expert_down and op != .softcapped_swiglu) {
+            self.exl3_meta_key = null;
+        }
         var p: gpu.Params = .{ .rows = rows, .row0 = row0, .pos = self.position, .flags = if (round_out) gpu.flag_round_out else 0 };
         switch (op) {
             .embed => |e| {
@@ -1980,7 +2465,11 @@ pub const Engine = struct {
                 p.n = e.out.width;
                 if (e.round == .bf16) p.flags |= gpu.flag_round_bf16;
                 const qb = quantBuffers(w);
-                try gpu.dispatch(self.ctx, "mk_embed", &.{ qb[0], qb[1], qb[2], self.arena }, &p, @as(usize, rows) * p.n, 256);
+                if (w.block_fp8 != null) {
+                    try gpu.dispatch(self.ctx, "mk_embed_fp8", &.{ w.buffer, qb[1], self.arena }, &p, @as(usize, rows) * p.n, 256);
+                } else {
+                    try gpu.dispatch(self.ctx, "mk_embed", &.{ qb[0], qb[1], qb[2], self.arena }, &p, @as(usize, rows) * p.n, 256);
+                }
             },
             .rmsnorm => |n| {
                 const x = self.words(n.x);
@@ -2003,7 +2492,7 @@ pub const Engine = struct {
                 }
                 const tg = gpu.normThreads(n.group);
                 const fast = self.knobs.rmsnorm_fast and p.n % 4 == 0 and p.n <= 4 * tg and x.off % 4 == 0 and x.stride % 4 == 0 and o.off % 4 == 0 and o.stride % 4 == 0 and
-                    if (n.weight) |id| ((self.bound[id].tensor.dtype == .bf16 and p.w % 8 == 0) or (self.bound[id].tensor.dtype == .f32 and p.w % 16 == 0)) else true;
+                    if (n.weight) |id| ((self.bound[id].tensor.dtype == .bf16 and p.w % 2 == 0) or (self.bound[id].tensor.dtype == .f32 and p.w % 4 == 0)) else true;
                 try gpu.dispatch(self.ctx, if (fast) "mk_rmsnorm_vec" else "mk_rmsnorm", &.{ wbuf, self.arena }, &p, @as(usize, rows) * p.heads * tg, tg);
             },
             .linear => |l| {
@@ -2018,6 +2507,69 @@ pub const Engine = struct {
                 p.n = l.x.width;
                 p.m = l.out.width;
                 const qb = quantBuffers(w);
+                if (w.exl3) |ex| {
+                    try self.exl3DenseLinear(w, ex, &p, l.input_bf16);
+                    self.prepWritten(l.out);
+                    return;
+                }
+                if (w.nvfp4) |nv| {
+                    p.s = nv.scale_offset;
+                    p.scale = nv.scale2;
+                    if (rows <= 8 and p.n % 128 == 0 and w.tensor.offset % 4 == 0 and p.x % 4 == 0 and p.xs % 4 == 0) {
+                        const n_tiles: u32 = (p.m + 15) / 16;
+                        const k_blocks: u32 = p.n / 128;
+                        const desired: u32 = if (n_tiles >= 256 or (n_tiles >= 120 and p.n <= 2304)) 1 else (384 + n_tiles - 1) / n_tiles;
+                        const max_by_k: u32 = @max(@as(u32, 1), k_blocks / 4);
+                        const can_split = (p.m % 16 == 0) and (p.y % 4 == 0) and (p.ys % 4 == 0) and (p.m <= 4096) and self.splitk_mma != null;
+                        const splits: u32 = if (can_split) @min(@as(u32, 8), @min(desired, max_by_k)) else 1;
+                        p.taps = splits;
+                        if (splits == 1) {
+                            try gpu.dispatch(self.ctx, "df_nvfp4_mma_m8n16", &.{ self.arena, w.buffer, nv.scales, self.arena }, &p, @as(usize, n_tiles) * 64, 64);
+                        } else {
+                            const sbuf = self.splitk_mma.?;
+                            self.ctx.nano_dispatch_flags = null;
+                            try gpu.dispatch(self.ctx, "df_nvfp4_mma_m8n16", &.{ self.arena, w.buffer, nv.scales, sbuf }, &p, @as(usize, splits) * n_tiles * 64, 64);
+                            try gpu.dispatch(self.ctx, "df_bf16_splitk_reduce", &.{ sbuf, self.arena }, &p, @as(usize, rows) * (p.m / 4), 256);
+                            self.force_barrier = true;
+                        }
+                    } else if (rows > 8 and p.n >= 32 and p.n % 32 == 0 and w.tensor.offset % 4 == 0 and p.x % 4 == 0 and p.xs % 4 == 0) {
+                        const tiles_n = (@as(usize, p.m) + 31) / 32;
+                        const tiles_r = (@as(usize, rows) + 31) / 32;
+                        try gpu.dispatch(self.ctx, "df_nvfp4_linear_tile", &.{ self.arena, w.buffer, nv.scales, self.arena }, &p, tiles_n * tiles_r * 128, 128);
+                    } else if (p.n % 16 == 0 and w.tensor.offset % 4 == 0) {
+                        try gpu.dispatch(self.ctx, "df_nvfp4_linear_generic", &.{ self.arena, w.buffer, nv.scales, self.arena }, &p, @as(usize, rows) * p.m * 32, 128);
+                    } else return error.InvalidDraftLinearWidth;
+                    self.prepWritten(l.out);
+                    return;
+                }
+                if (w.block_fp8) |bf| {
+                    const fp8_aligned = p.n % 128 == 0 and w.tensor.offset % 4 == 0 and p.x % 4 == 0 and p.xs % 4 == 0;
+                    const scale_ok = if (bf.scale_dtype == 0) bf.scale_offset % 4 == 0 else bf.scale_offset % 2 == 0;
+                    if (rows > 8 and fp8_aligned and scale_ok and l.input_bf16) {
+                        const tiles = ((@as(usize, p.m) + 31) / 32) * ((@as(usize, rows) + 31) / 32);
+                        try gpu.dispatch(self.ctx, "mk_fp8_mma_m32n32_prefill", &.{ w.buffer, qb[1], self.arena }, &p, tiles * 128, 128);
+                    } else if (rows >= 1 and rows <= 8 and fp8_aligned and scale_ok and l.input_bf16 and self.knobs.bf16_verify_mma and self.knobs.bf16_linear_tile) {
+                        if (p.m <= 4096 and p.n >= 256 and p.m % 8 == 0) {
+                            if (gearbox.BatchGear.fp8SplitKSimds(p.n / 128, p.m, self.hw) == 6) {
+                                try gpu.dispatch(self.ctx, "mk_fp8_mma_m8n8_splitk6", &.{ w.buffer, qb[1], self.arena }, &p, @as(usize, p.m / 8) * 192, 192);
+                            } else {
+                                try gpu.dispatch(self.ctx, "mk_fp8_mma_m8n8_intg_splitk", &.{ w.buffer, qb[1], self.arena }, &p, @as(usize, p.m / 8) * 128, 128);
+                            }
+                        } else {
+                            try gpu.dispatch(self.ctx, "mk_fp8_mma_m8n32_direct", &.{ w.buffer, qb[1], self.arena }, &p, ((@as(usize, p.m) + 31) / 32) * 128, 128);
+                        }
+                    } else if (rows == 1 and fp8_aligned and scale_ok and self.knobs.bf16_linear_tile) {
+                        if (p.m <= 256) {
+                            try gpu.dispatch(self.ctx, "mk_fp8_linear_decode_splitk", &.{ w.buffer, qb[1], self.arena }, &p, @as(usize, p.m) * inkling_plan.splitk_threads, inkling_plan.splitk_threads);
+                        } else {
+                            try gpu.dispatch(self.ctx, "mk_fp8_linear_decode_4x1", &.{ w.buffer, qb[1], self.arena }, &p, ((@as(usize, p.m) + 3) / 4) * 32, 128);
+                        }
+                    } else {
+                        try gpu.dispatch(self.ctx, "mk_fp8_linear_generic", &.{ w.buffer, qb[1], self.arena }, &p, ((@as(usize, p.m) * rows + 3) / 4) * 128, 128);
+                    }
+                    self.prepWritten(l.out);
+                    return;
+                }
                 // c2-prefill-mlx (knob mlx_qmm2): the products stock MLX runs unsplit, restructured.
                 if (rows > 1 and self.knobs.mlx_qmm2 and self.splitk != null and mlxApplies(w, p.n, p.m, rows) and mlx2Applies(&p, 64)) {
                     try mlx2Linear(self.ctx, qb, self.arena, &p);
@@ -2062,9 +2614,9 @@ pub const Engine = struct {
                     try gpu.dispatch(self.ctx, name, &.{ w.buffer, self.arena }, &p, groups * 128, 128);
                 } else if (self.knobs.bf16_linear_tile and w.tensor.dtype == .bf16 and w.quant == null and
                     self.knobs.bf16_decode_splitk and rows >= 1 and rows <= 8 and l.input_bf16 and
-                    p.m <= 128 and p.n % 128 == 0 and w.tensor.offset % 8 == 0 and p.x % 4 == 0 and p.xs % 4 == 0)
+                    p.m <= 128 and p.n % 128 == 0 and w.tensor.offset % 2 == 0 and p.x % 4 == 0 and p.xs % 4 == 0)
                 {
-                    const splitk_vec8 = self.knobs.bf16_decode_wide and p.n % 256 == 0 and w.tensor.offset % 16 == 0;
+                    const splitk_vec8 = self.knobs.bf16_decode_wide and p.n % 256 == 0 and w.tensor.offset % 4 == 0;
                     const kname: [:0]const u8 = if (rows == 1)
                         (if (splitk_vec8) "mk_bf16_linear_splitk_vec8" else "mk_bf16_linear_splitk")
                     else
@@ -2112,8 +2664,8 @@ pub const Engine = struct {
                     const tile = self.knobs.bf16_prefill_tile;
                     const full_tile = tile != 0 and rows % tile == 0;
                     const tiles = if (full_tile) rows / tile else if (rows == 1) rows else (rows + 3) / 4;
-                    const vector = p.n % 128 == 0 and p.x % 4 == 0 and p.xs % 4 == 0 and w.tensor.offset % 8 == 0;
-                    const wide8 = self.knobs.bf16_decode_wide and vector and p.n % 256 == 0 and w.tensor.offset % 16 == 0;
+                    const vector = p.n % 128 == 0 and p.x % 4 == 0 and p.xs % 4 == 0 and w.tensor.offset % 2 == 0;
+                    const wide8 = self.knobs.bf16_decode_wide and vector and p.n % 256 == 0 and w.tensor.offset % 4 == 0;
                     if (rows >= 2 and rows <= 8 and wide8) {
                         try gpu.dispatch(self.ctx, "mk_bf16_linear_1xR_vec8", &.{ w.buffer, self.arena }, &p, @as(usize, p.m) * 32, self.knobs.linear_group);
                     } else if (rows >= 2 and rows <= 8 and vector and self.knobs.bf16_decode_vec) {
@@ -2281,7 +2833,7 @@ pub const Engine = struct {
                 p.w = query.tensor.offset + @as(usize, d.query_index) * d.partial.width * query.tensor.dtype.byteSize();
                 p.dtype = @backingInt(query.tensor.dtype);
                 p.scale = d.scale;
-                if (self.knobs.depth_attention_fast and p.heads <= 8 and query.tensor.dtype == .f32 and p.w % 16 == 0 and
+                if (self.knobs.depth_attention_fast and p.heads <= 8 and query.tensor.dtype == .f32 and p.w % 4 == 0 and
                     bank.off % 4 == 0 and bank.stride % 4 == 0 and partial.off % 4 == 0 and partial.stride % 4 == 0 and o.off % 4 == 0 and o.stride % 4 == 0 and
                     (p.n == inkling_plan.hidden or (p.n % 4 == 0 and p.n <= 1024)))
                 {
@@ -3053,7 +3605,7 @@ fn encodeControllerMerge(self: *Engine, ops: []const ir.Op, i: u32, rows: u32, p
     p.m = m.out.width;
     if (m.round == .bf16) p.flags |= gpu.flag_round_bf16;
     if (self.knobs.bf16_verify_mma and self.knobs.bf16_linear_tile and l0.input_bf16 and l1.input_bf16 and
-        p.n == 64 and p.m % 16 == 0 and w0.tensor.offset % 16 == 0 and w1.tensor.offset % 16 == 0 and
+        p.n == 64 and p.m % 16 == 0 and w0.tensor.offset % 8 == 0 and w1.tensor.offset % 8 == 0 and
         xin.off % 4 == 0 and xin.stride % 4 == 0)
     {
         try gpu.dispatch(self.ctx, "mk_bf16_controller_merge_mma", &.{ w0.buffer, w1.buffer, self.arena }, p, @as(usize, p.m / 16) * 64, 64);
@@ -3263,8 +3815,8 @@ fn encodeFused(self: *Engine, step: plan.Step, row0: u32, rows: u32) !void {
             const aligned = n.group % 4 == 0 and n.group <= 4 * tg and a.off % 4 == 0 and a.stride % 4 == 0 and
                 other.off % 4 == 0 and other.stride % 4 == 0 and res.off % 4 == 0 and res.stride % 4 == 0 and
                 out.off % 4 == 0 and out.stride % 4 == 0 and
-                (if (n.weight) |id| ((self.bound[id].tensor.dtype == .bf16 and self.bound[id].tensor.offset % 8 == 0) or
-                    (self.bound[id].tensor.dtype == .f32 and self.bound[id].tensor.offset % 16 == 0)) else true);
+                (if (n.weight) |id| ((self.bound[id].tensor.dtype == .bf16 and self.bound[id].tensor.offset % 2 == 0) or
+                    (self.bound[id].tensor.dtype == .f32 and self.bound[id].tensor.offset % 4 == 0)) else true);
             if (aligned) {
                 var wbuf = self.arena;
                 if (n.weight) |id| {
@@ -3327,8 +3879,8 @@ fn encodeFused(self: *Engine, step: plan.Step, row0: u32, rows: u32) !void {
             const aligned = n.group % 4 == 0 and n.group <= 4 * tg and hid.off % 4 == 0 and hid.stride % 4 == 0 and
                 msg.off % 4 == 0 and msg.stride % 4 == 0 and gates.off % 4 == 0 and gates.stride % 4 == 0 and
                 out.off % 4 == 0 and out.stride % 4 == 0 and
-                (if (n.weight) |id| ((self.bound[id].tensor.dtype == .bf16 and self.bound[id].tensor.offset % 8 == 0) or
-                    (self.bound[id].tensor.dtype == .f32 and self.bound[id].tensor.offset % 16 == 0)) else true);
+                (if (n.weight) |id| ((self.bound[id].tensor.dtype == .bf16 and self.bound[id].tensor.offset % 2 == 0) or
+                    (self.bound[id].tensor.dtype == .f32 and self.bound[id].tensor.offset % 4 == 0)) else true);
             if (aligned) {
                 var np: gpu.Params = .{ .rows = rows, .row0 = row0, .pos = self.position, .x = hid.off, .xs = hid.stride, .y = msg.off, .ys = msg.stride, .z = gates.off, .zs = gates.stride, .every = out.off, .pad_k = out.stride, .n = n.group, .eps = n.eps };
                 var wbuf = self.arena;
@@ -3362,23 +3914,59 @@ fn encodeFused(self: *Engine, step: plan.Step, row0: u32, rows: u32) !void {
             if (xin.off % 4 != 0 or xin.stride % 4 != 0 or x.p.n % 128 != 0) aligned = false;
             var wide8 = aligned and self.knobs.bf16_decode_wide and x.p.n % 256 == 0;
             var mma_ok = rows >= 1 and rows <= 8 and self.knobs.bf16_verify_mma and self.knobs.bf16_linear_tile and
-                x.p.n % 64 == 0 and xin.off % 4 == 0 and xin.stride % 4 == 0;
+                x.p.n % 64 == 0 and xin.off % 4 == 0 and xin.stride % 4 == 0 and w0.block_fp8 == null;
+            var fp8_mma_ok = rows >= 1 and rows <= 8 and self.knobs.bf16_verify_mma and self.knobs.bf16_linear_tile and
+                x.p.n % 128 == 0 and xin.off % 4 == 0 and xin.stride % 4 == 0 and w0.block_fp8 != null;
+            var fp8_vec_ok = rows == 1 and self.knobs.bf16_linear_tile and
+                x.p.n % 128 == 0 and xin.off % 4 == 0 and xin.stride % 4 == 0 and w0.block_fp8 != null;
+            var fp8_vec_simds: usize = 0;
+            var fp8_mma_tiles: usize = 0;
+            var fp8_max_m: u32 = 0;
             var mma_tiles: usize = 0;
             for (0..m.count) |k| {
                 const l = ops[cursor].linear;
                 const w = self.bound[l.w];
                 const out = self.words(l.out);
-                if (w.tensor.dtype != .bf16 or w.quant != null or w.tensor.offset % 8 != 0 or l.out.width % 4 != 0) aligned = false;
-                if (w.tensor.offset % 16 != 0) wide8 = false;
+                if (w.tensor.dtype != .bf16 or w.quant != null or w.tensor.offset % 2 != 0 or l.out.width % 4 != 0) aligned = false;
+                if (w.tensor.offset % 4 != 0) wide8 = false;
                 if (!l.input_bf16 or w.tensor.dtype != .bf16 or w.quant != null or w.tensor.offset % 16 != 0 or l.out.width % 8 != 0) mma_ok = false;
+                if (w.block_fp8) |bf| {
+                    fp8_max_m = @max(fp8_max_m, l.out.width);
+                    const scale_ok = if (bf.scale_dtype == 0) bf.scale_offset % 4 == 0 else bf.scale_offset % 2 == 0;
+                    if (!l.input_bf16 or w.tensor.offset % 4 != 0 or !scale_ok or
+                        bf.scales.handle != w0.buffer.handle or l.out.width % 8 != 0) fp8_mma_ok = false;
+                    if (w.tensor.offset % 4 != 0 or !scale_ok or bf.scales.handle != w0.buffer.handle) fp8_vec_ok = false;
+                    x.mat[k] = .{
+                        .w = w.tensor.offset,
+                        .s = bf.scale_offset,
+                        .m = l.out.width,
+                        .y = out.off,
+                        .ys = out.stride,
+                        .sdtype = bf.scale_dtype,
+                        .bdtype = bf.row_block,
+                    };
+                } else {
+                    fp8_mma_ok = false;
+                    fp8_vec_ok = false;
+                    x.mat[k] = .{ .w = w.tensor.offset, .m = l.out.width, .y = out.off, .ys = out.stride };
+                }
                 mma_tiles += (l.out.width + 15) / 16;
-                x.mat[k] = .{ .w = w.tensor.offset, .m = l.out.width, .y = out.off, .ys = out.stride };
+                fp8_mma_tiles += (l.out.width + 7) / 8;
+                fp8_vec_simds += (l.out.width + 3) / 4;
                 simds += l.out.width / 4;
                 const rounded = ((m.round_mask >> @intCast(k)) & 1) != 0;
                 cursor += if (rounded) @as(u32, 2) else 1;
             }
             if (mma_ok) {
                 try gpu.dispatch(self.ctx, "mk_multi_bf16_mma_m8n16_direct", &.{ w0.buffer, self.arena }, &x, mma_tiles * 64, 64);
+            } else if (fp8_mma_ok) {
+                if (gearbox.BatchGear.fp8SplitKSimds(x.p.n / 128, fp8_max_m, self.hw) == 6) {
+                    try gpu.dispatch(self.ctx, "mk_multi_fp8_mma_m8n8_splitk6", &.{ w0.buffer, self.arena }, &x, fp8_mma_tiles * 192, 192);
+                } else {
+                    try gpu.dispatch(self.ctx, "mk_multi_fp8_mma_m8n8_intg_splitk", &.{ w0.buffer, self.arena }, &x, fp8_mma_tiles * 128, 128);
+                }
+            } else if (fp8_vec_ok) {
+                try gpu.dispatch(self.ctx, "mk_multi_fp8_4x1_vec", &.{ w0.buffer, self.arena }, &x, fp8_vec_simds * 32, 128);
             } else if (aligned and (self.knobs.bf16_decode_vec or wide8)) {
                 const kname: [:0]const u8 = if (rows == 1)
                     (if (wide8) "mk_multi_bf16_4x1_vec8" else "mk_multi_bf16_4x1_vec")
@@ -3405,7 +3993,33 @@ fn encodeFused(self: *Engine, step: plan.Step, row0: u32, rows: u32) !void {
             const w = self.bound[l.w];
             const xin = self.words(l.x);
             const out = self.words(cap.out);
-            if (rows >= 1 and rows <= 8 and self.knobs.bf16_verify_mma and self.knobs.bf16_linear_tile and
+            if (w.block_fp8) |bf| {
+                const fp8_ok = l.x.width % 128 == 0 and xin.off % 4 == 0 and xin.stride % 4 == 0 and w.tensor.offset % 4 == 0;
+                const scale_ok = if (bf.scale_dtype == 0) bf.scale_offset % 4 == 0 else bf.scale_offset % 2 == 0;
+                const fp8_mma_ok = rows >= 1 and rows <= 8 and self.knobs.bf16_verify_mma and self.knobs.bf16_linear_tile and l.input_bf16 and fp8_ok and scale_ok;
+                const fp8_vec_ok = rows == 1 and self.knobs.bf16_linear_tile and fp8_ok and scale_ok;
+                if (fp8_mma_ok or fp8_vec_ok) {
+                    p.w = w.tensor.offset;
+                    p.s = bf.scale_offset;
+                    p.sdtype = bf.scale_dtype;
+                    p.group = bf.row_block;
+                    p.x = xin.off;
+                    p.xs = xin.stride;
+                    p.y = out.off;
+                    p.ys = out.stride;
+                    p.n = l.x.width;
+                    p.m = cap.out.width;
+                    p.scale = cap.transform.softcap;
+                    if (fp8_mma_ok) {
+                        try gpu.dispatch(self.ctx, "mk_fp8_mma_m8n32_softcap_direct", &.{ w.buffer, bf.scales, self.arena }, &p, ((@as(usize, p.m) + 31) / 32) * 128, 128);
+                    } else {
+                        try gpu.dispatch(self.ctx, "mk_fp8_linear_4x1_softcap", &.{ w.buffer, bf.scales, self.arena }, &p, ((@as(usize, p.m) + 3) / 4) * 32, 128);
+                    }
+                } else {
+                    self.ctx.nano_dispatch_flags = null;
+                    for (0..3) |k| try self.encode(ops[i + k], row0, rows);
+                }
+            } else if (rows >= 1 and rows <= 8 and self.knobs.bf16_verify_mma and self.knobs.bf16_linear_tile and
                 cap.out.width >= 16384 and l.input_bf16 and w.tensor.dtype == .bf16 and w.quant == null and
                 l.x.width % 64 == 0 and xin.off % 4 == 0 and xin.stride % 4 == 0 and w.tensor.offset % 16 == 0 and
                 w.tensor.shape[0] >= ((@as(u64, cap.out.width) + 15) / 16) * 16)
@@ -3424,7 +4038,7 @@ fn encodeFused(self: *Engine, step: plan.Step, row0: u32, rows: u32) !void {
                     try gpu.dispatch(self.ctx, "mk_bf16_mma_m8n16_softcap_direct", &.{ w.buffer, self.arena }, &p, ((@as(usize, p.m) + 15) / 16) * 64, 64);
                 }
             } else {
-                const vector = l.x.width % 128 == 0 and xin.off % 4 == 0 and xin.stride % 4 == 0 and w.tensor.offset % 8 == 0;
+                const vector = l.x.width % 128 == 0 and xin.off % 4 == 0 and xin.stride % 4 == 0 and w.tensor.offset % 2 == 0;
                 if (rows >= 1 and rows <= 8 and self.knobs.bf16_linear_tile and w.tensor.dtype == .bf16 and w.quant == null and vector and (self.knobs.bf16_decode_vec or self.knobs.bf16_decode_wide)) {
                     p.w = w.tensor.offset;
                     p.x = xin.off;
@@ -3434,7 +4048,7 @@ fn encodeFused(self: *Engine, step: plan.Step, row0: u32, rows: u32) !void {
                     p.n = l.x.width;
                     p.m = cap.out.width;
                     p.scale = cap.transform.softcap;
-                    const wide8 = self.knobs.bf16_decode_wide and p.n % 256 == 0 and w.tensor.offset % 16 == 0;
+                    const wide8 = self.knobs.bf16_decode_wide and p.n % 256 == 0 and w.tensor.offset % 4 == 0;
                     const kname: [:0]const u8 = if (rows == 1)
                         (if (wide8) "mk_bf16_linear_4x1_softcap_vec8" else "mk_bf16_linear_4x1_softcap")
                     else if (wide8)
@@ -3460,7 +4074,46 @@ fn encodeFused(self: *Engine, step: plan.Step, row0: u32, rows: u32) !void {
             const xw = self.words(l1.x);
             const out = self.words(cap0.out);
             const weak_out = self.words(cap1.out);
-            if (rows >= 1 and rows <= 8 and self.knobs.bf16_verify_mma and self.knobs.bf16_linear_tile and
+            if (w.block_fp8) |bf| {
+                const fp8_ok = l0.x.width % 128 == 0 and xs.off % 4 == 0 and xs.stride % 4 == 0 and
+                    xw.off % 4 == 0 and xw.stride % 4 == 0 and w.tensor.offset % 4 == 0;
+                const scale_ok = if (bf.scale_dtype == 0) bf.scale_offset % 4 == 0 else bf.scale_offset % 2 == 0;
+                const fp8_mma_ok = rows >= 1 and rows <= 8 and self.knobs.bf16_verify_mma and self.knobs.bf16_linear_tile and
+                    l0.input_bf16 and l1.input_bf16 and fp8_ok and scale_ok;
+                const fp8_vec_ok = rows == 1 and self.knobs.bf16_linear_tile and fp8_ok and scale_ok;
+                if (fp8_mma_ok or fp8_vec_ok) {
+                    p.w = w.tensor.offset;
+                    p.s = bf.scale_offset;
+                    p.sdtype = bf.scale_dtype;
+                    p.group = bf.row_block;
+                    p.x = xs.off;
+                    p.xs = xs.stride;
+                    p.z = xw.off;
+                    p.zs = xw.stride;
+                    p.y = out.off;
+                    p.ys = out.stride;
+                    p.every = weak_out.off;
+                    p.pad_k = weak_out.stride;
+                    p.n = l0.x.width;
+                    p.m = cap0.out.width;
+                    p.scale = cap0.transform.softcap;
+                    p.eps = cd.omega;
+                    if (fp8_mma_ok) {
+                        const kname: [:0]const u8 = if (!cd.adaptive) "mk_fp8_mma_m8n32_softcap_loopcd_direct" else "mk_fp8_mma_m8n32_softcap_dual_direct";
+                        try gpu.dispatch(self.ctx, kname, &.{ w.buffer, bf.scales, self.arena }, &p, ((@as(usize, p.m) + 31) / 32) * 128, 128);
+                    } else {
+                        const kname: [:0]const u8 = if (!cd.adaptive) "mk_fp8_linear_4x2_softcap_loopcd" else "mk_fp8_linear_4x2_softcap_dual";
+                        try gpu.dispatch(self.ctx, kname, &.{ w.buffer, bf.scales, self.arena }, &p, ((@as(usize, p.m) + 3) / 4) * 32, 128);
+                    }
+                    if (cd.adaptive) {
+                        self.ctx.nano_dispatch_flags = null;
+                        try self.encodeLoopCdContrast(cd, row0, rows);
+                    }
+                } else {
+                    self.ctx.nano_dispatch_flags = null;
+                    for (0..7) |k| try self.encode(ops[i + k], row0, rows);
+                }
+            } else if (rows >= 1 and rows <= 8 and self.knobs.bf16_verify_mma and self.knobs.bf16_linear_tile and
                 cap0.out.width >= 16384 and l0.input_bf16 and l1.input_bf16 and
                 w.tensor.dtype == .bf16 and w.quant == null and
                 l0.x.width % 64 == 0 and xs.off % 4 == 0 and xs.stride % 4 == 0 and
@@ -3493,7 +4146,7 @@ fn encodeFused(self: *Engine, step: plan.Step, row0: u32, rows: u32) !void {
                 }
             } else {
                 const vector = l0.x.width % 128 == 0 and xs.off % 4 == 0 and xs.stride % 4 == 0 and
-                    xw.off % 4 == 0 and xw.stride % 4 == 0 and w.tensor.offset % 8 == 0;
+                    xw.off % 4 == 0 and xw.stride % 4 == 0 and w.tensor.offset % 2 == 0;
                 if (rows >= 1 and rows <= 8 and self.knobs.bf16_linear_tile and w.tensor.dtype == .bf16 and w.quant == null and vector and (self.knobs.bf16_decode_vec or self.knobs.bf16_decode_wide)) {
                     p.w = w.tensor.offset;
                     p.x = xs.off;
@@ -3508,7 +4161,7 @@ fn encodeFused(self: *Engine, step: plan.Step, row0: u32, rows: u32) !void {
                     p.m = cap0.out.width;
                     p.scale = cap0.transform.softcap;
                     p.eps = cd.omega;
-                    const wide8 = self.knobs.bf16_decode_wide and p.n % 256 == 0 and w.tensor.offset % 16 == 0;
+                    const wide8 = self.knobs.bf16_decode_wide and p.n % 256 == 0 and w.tensor.offset % 4 == 0;
                     const kname: [:0]const u8 = if (rows == 1) (if (!cd.adaptive)
                         (if (wide8) "mk_bf16_linear_4x2_softcap_loopcd_vec8" else "mk_bf16_linear_4x2_softcap_loopcd")
                     else
@@ -3540,7 +4193,7 @@ fn encodeFused(self: *Engine, step: plan.Step, row0: u32, rows: u32) !void {
             const width = d.partial.width;
             const heads = d.bank.width / width + 1;
             const q_off = query.tensor.offset + @as(usize, d.query_index) * width * query.tensor.dtype.byteSize();
-            if (heads <= 8 and query.tensor.dtype == .f32 and q_off % 16 == 0 and
+            if (heads <= 8 and query.tensor.dtype == .f32 and q_off % 4 == 0 and
                 bank.off % 4 == 0 and bank.stride % 4 == 0 and partial.off % 4 == 0 and partial.stride % 4 == 0 and
                 msg.off % 4 == 0 and msg.stride % 4 == 0 and inp.off % 4 == 0 and inp.stride % 4 == 0 and
                 cat0.off % 4 == 0 and cat0.stride % 4 == 0 and width % 4 == 0 and
@@ -3582,9 +4235,9 @@ fn encodeFused(self: *Engine, step: plan.Step, row0: u32, rows: u32) !void {
             const width = d.partial.width;
             const heads = d.bank.width / width + 1;
             const q_off = query.tensor.offset + @as(usize, d.query_index) * width * query.tensor.dtype.byteSize();
-            const w_ok = if (n.weight) |id| ((self.bound[id].tensor.dtype == .bf16 and self.bound[id].tensor.offset % 8 == 0) or
-                (self.bound[id].tensor.dtype == .f32 and self.bound[id].tensor.offset % 16 == 0)) else true;
-            if (heads <= 8 and query.tensor.dtype == .f32 and q_off % 16 == 0 and w_ok and
+            const w_ok = if (n.weight) |id| ((self.bound[id].tensor.dtype == .bf16 and self.bound[id].tensor.offset % 2 == 0) or
+                (self.bound[id].tensor.dtype == .f32 and self.bound[id].tensor.offset % 4 == 0)) else true;
+            if (heads <= 8 and query.tensor.dtype == .f32 and q_off % 4 == 0 and w_ok and
                 bank.off % 4 == 0 and bank.stride % 4 == 0 and partial.off % 4 == 0 and partial.stride % 4 == 0 and
                 out.off % 4 == 0 and out.stride % 4 == 0 and width % 4 == 0 and
                 (width == inkling_plan.hidden or width <= 1024))
@@ -3841,23 +4494,33 @@ fn encodeRelativeStriped(self: *Engine, a: @FieldType(ir.Op, "relative_attention
         const max_rows = @min(self.batch, 8);
         const cap_parts_fixed: u32 = @intCast(@min(@as(usize, Engine.max_stripe_parts), parts.floats().len / (@as(usize, max_rows) * a.heads * 130)));
         if (cap_parts_fixed > 0) {
-            const stripe_span: u32 = if (cap_parts_fixed == 1)
-                self.context
-            else if (a.window == 0)
-                @max(@as(u32, 32), (((self.context + cap_parts_fixed - 1) / cap_parts_fixed) + 31) & ~@as(u32, 31))
-            else
-                @max(@as(u32, 32), ((((a.window + 7) + (cap_parts_fixed - 1) - 1) / (cap_parts_fixed - 1)) + 31) & ~@as(u32, 31));
-            const pos0 = self.position + p.row0;
-            const pos_last = pos0 + p.rows - 1;
-            const vis0: u32 = if (a.window == 0) pos0 + 1 else @min(pos0 + 1, a.window);
-            const first_min: u32 = pos0 + 1 - vis0;
-            const block_start: u32 = (first_min / stripe_span) * stripe_span;
-            const fixed_taps: u32 = ((pos_last + 1) - block_start + stripe_span - 1) / stripe_span;
-            if (fixed_taps <= cap_parts_fixed) {
-                use_mma = true;
-                taps = fixed_taps;
-                p.rot = block_start;
-                p.kind = stripe_span;
+            if (self.knobs.adaptive_gearbox and !gearbox.envDisabled()) {
+                const plan_rel = gearbox.AttentionGear.selectRelativeAttention(self.position + p.row0, p.rows, self.context, a.window, cap_parts_fixed);
+                if (plan_rel.use_mma) {
+                    use_mma = true;
+                    taps = plan_rel.taps;
+                    p.rot = plan_rel.block_start;
+                    p.kind = plan_rel.stripe_span;
+                }
+            } else {
+                const stripe_span: u32 = if (cap_parts_fixed == 1)
+                    self.context
+                else if (a.window == 0)
+                    @max(@as(u32, 32), (((self.context + cap_parts_fixed - 1) / cap_parts_fixed) + 31) & ~@as(u32, 31))
+                else
+                    @max(@as(u32, 32), ((((a.window + 7) + (cap_parts_fixed - 1) - 1) / (cap_parts_fixed - 1)) + 31) & ~@as(u32, 31));
+                const pos0 = self.position + p.row0;
+                const pos_last = pos0 + p.rows - 1;
+                const vis0: u32 = if (a.window == 0) pos0 + 1 else @min(pos0 + 1, a.window);
+                const first_min: u32 = pos0 + 1 - vis0;
+                const block_start: u32 = (first_min / stripe_span) * stripe_span;
+                const fixed_taps: u32 = ((pos_last + 1) - block_start + stripe_span - 1) / stripe_span;
+                if (fixed_taps <= cap_parts_fixed) {
+                    use_mma = true;
+                    taps = fixed_taps;
+                    p.rot = block_start;
+                    p.kind = stripe_span;
+                }
             }
         }
     }
@@ -4231,7 +4894,11 @@ fn d2EncodeEmbed(self: *Engine, e: @FieldType(ir.Op, "embed"), gen: u32) !void {
     p.every = gen;
     if (e.round == .bf16) p.flags |= gpu.flag_round_bf16;
     const qb = Engine.quantBuffers(w);
-    try gpu.dispatch(self.ctx, "mk_d2_embed_gated", &.{ qb[0], qb[1], qb[2], self.arena, self.d2_gate_buf.? }, &p, p.n, 256);
+    if (w.block_fp8 != null) {
+        try gpu.dispatch(self.ctx, "mk_d2_embed_fp8_gated", &.{ w.buffer, qb[1], self.arena, self.d2_gate_buf.? }, &p, p.n, 256);
+    } else {
+        try gpu.dispatch(self.ctx, "mk_d2_embed_gated", &.{ qb[0], qb[1], qb[2], self.arena, self.d2_gate_buf.? }, &p, p.n, 256);
+    }
 }
 
 // ---- prefill-mlx (exact) ----

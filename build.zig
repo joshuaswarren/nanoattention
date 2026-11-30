@@ -16,6 +16,7 @@ fn addMetalSdk(b: *std.Build, module: *std.Build.Module, sdk: ?[]const u8) void 
     module.linkFramework("Metal", .{});
     module.linkFramework("CoreGraphics", .{});
     module.linkFramework("ImageIO", .{});
+    if (module.resolved_target.?.result.os.tag == .macos) module.linkFramework("IOKit", .{});
 }
 
 fn addSmokeExe(
@@ -47,6 +48,7 @@ fn addSmokeExe(
     smoke_mod.linkFramework("Metal", .{});
     smoke_mod.linkFramework("CoreGraphics", .{});
     smoke_mod.linkFramework("ImageIO", .{});
+    if (target.result.os.tag == .macos) smoke_mod.linkFramework("IOKit", .{});
     return b.addExecutable(.{ .name = name, .root_module = smoke_mod });
 }
 

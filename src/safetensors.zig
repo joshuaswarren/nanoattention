@@ -12,19 +12,21 @@ pub const DType = enum(u32) {
     u8 = 3,
     u32 = 4,
     f8_e4m3 = 5,
+    i16 = 6,
+    i32 = 7,
 
     pub fn isFloat(self: DType) bool {
         return switch (self) {
             .f32, .f16, .bf16 => true,
-            .u8, .u32, .f8_e4m3 => false,
+            .u8, .u32, .f8_e4m3, .i16, .i32 => false,
         };
     }
 
     pub fn byteSize(self: DType) usize {
         return switch (self) {
             .u8, .f8_e4m3 => 1,
-            .f16, .bf16 => 2,
-            .f32, .u32 => 4,
+            .f16, .bf16, .i16 => 2,
+            .f32, .u32, .i32 => 4,
         };
     }
 };
@@ -107,7 +109,7 @@ fn parseTensor(allocator: std.mem.Allocator, value: std.json.Value, data_start: 
     const shape_value = value.object.get("shape") orelse return error.InvalidTensor;
     const offsets_value = value.object.get("data_offsets") orelse return error.InvalidTensor;
     if (dtype_value != .string) return error.InvalidTensor;
-    const dtype: DType = if (std.mem.eql(u8, dtype_value.string, "F32")) .f32 else if (std.mem.eql(u8, dtype_value.string, "F16")) .f16 else if (std.mem.eql(u8, dtype_value.string, "BF16")) .bf16 else if (std.mem.eql(u8, dtype_value.string, "U8")) .u8 else if (std.mem.eql(u8, dtype_value.string, "U32")) .u32 else if (std.mem.eql(u8, dtype_value.string, "F8_E4M3")) .f8_e4m3 else return error.UnsupportedDType;
+    const dtype: DType = if (std.mem.eql(u8, dtype_value.string, "F32")) .f32 else if (std.mem.eql(u8, dtype_value.string, "F16")) .f16 else if (std.mem.eql(u8, dtype_value.string, "BF16")) .bf16 else if (std.mem.eql(u8, dtype_value.string, "U8")) .u8 else if (std.mem.eql(u8, dtype_value.string, "U32")) .u32 else if (std.mem.eql(u8, dtype_value.string, "F8_E4M3")) .f8_e4m3 else if (std.mem.eql(u8, dtype_value.string, "I16")) .i16 else if (std.mem.eql(u8, dtype_value.string, "I32")) .i32 else return error.UnsupportedDType;
     if (shape_value != .array or offsets_value != .array or offsets_value.array.items.len != 2)
         return error.InvalidTensor;
     const shape = try allocator.alloc(usize, shape_value.array.items.len);
@@ -168,13 +170,37 @@ test "dtype ABI and packed integer storage remain distinct from floats" {
     try std.testing.expectEqual(@as(u32, 3), @backingInt(DType.u8));
     try std.testing.expectEqual(@as(u32, 4), @backingInt(DType.u32));
     try std.testing.expectEqual(@as(u32, 5), @backingInt(DType.f8_e4m3));
+    try std.testing.expectEqual(@as(u32, 6), @backingInt(DType.i16));
+    try std.testing.expectEqual(@as(u32, 7), @backingInt(DType.i32));
     try std.testing.expect(DType.f32.isFloat());
     try std.testing.expect(DType.f16.isFloat());
     try std.testing.expect(DType.bf16.isFloat());
     try std.testing.expect(!DType.u8.isFloat());
     try std.testing.expect(!DType.u32.isFloat());
     try std.testing.expect(!DType.f8_e4m3.isFloat());
+    try std.testing.expect(!DType.i16.isFloat());
+    try std.testing.expect(!DType.i32.isFloat());
     try std.testing.expectEqual(@as(usize, 1), DType.f8_e4m3.byteSize());
+    try std.testing.expectEqual(@as(usize, 2), DType.i16.byteSize());
+    try std.testing.expectEqual(@as(usize, 4), DType.i32.byteSize());
+}
+
+test "packed I16 and I32 metadata use two and four byte elements" {
+    const json =
+        \\{"trellis":{"dtype":"I16","shape":[2,2,16],"data_offsets":[0,128]},
+        \\"mcg":{"dtype":"I32","shape":[],"data_offsets":[128,132]}}
+    ;
+    const bytes = try fixture(std.testing.allocator, json, 132);
+    defer std.testing.allocator.free(bytes);
+    var header = try Header.parse(std.testing.allocator, bytes);
+    defer header.deinit();
+    const trellis = header.get("trellis").?;
+    try std.testing.expectEqual(DType.i16, trellis.dtype);
+    try std.testing.expectEqual(@as(usize, 128), trellis.len);
+    const mcg = header.get("mcg").?;
+    try std.testing.expectEqual(DType.i32, mcg.dtype);
+    try std.testing.expectEqual(@as(usize, 0), mcg.shape.len);
+    try std.testing.expectEqual(@as(usize, 4), mcg.len);
 }
 
 test "F8_E4M3 metadata uses one byte elements without scalar float semantics" {

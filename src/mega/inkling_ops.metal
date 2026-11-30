@@ -931,13 +931,13 @@ kernel void mk_bf16_linear_4x8_full_vec(device const uchar *w [[buffer(0)]], dev
     const uint tiles = p.rows / T, simd = gid / 32;
     const uint row = (simd / tiles) * 4, t0 = p.row0 + (simd % tiles) * T;
     const uint stride = p.n / 4;
-    const device ushort4 *src = (device const ushort4 *)(w + p.w) + ulong(row) * stride;
+    const device packed_ushort4 *src = (device const packed_ushort4 *)(w + p.w) + ulong(row) * stride;
     const device float4 *x = (device const float4 *)(arena + p.x + t0 * p.xs);
     float4 acc[T] = {};
     for (uint k = lane; k < stride; k += 32) {
         float4 b[4];
         #pragma unroll
-        for (uint j = 0; j < 4; ++j) b[j] = as_type<float4>(uint4(src[k + ulong(j) * stride]) << 16);
+        for (uint j = 0; j < 4; ++j) b[j] = as_type<float4>(uint4(ushort4(src[k + ulong(j) * stride])) << 16);
         #pragma unroll
         for (uint t = 0; t < T; ++t) {
             const float4 a = x[t * (p.xs / 4) + k];
@@ -968,7 +968,7 @@ kernel void mk_bf16_linear_4x1_vec(device const uchar *w [[buffer(0)]], device f
     uint row = gid / 32 * 4;
     if (row >= p.m) return;
     const uint stride = p.n / 4;
-    device const ushort4 *weights = (device const ushort4 *)(w + p.w) + ulong(row) * stride;
+    device const packed_ushort4 *weights = (device const packed_ushort4 *)(w + p.w) + ulong(row) * stride;
     device const float4 *x = (device const float4 *)(arena + p.x + p.row0 * p.xs);
     float partial[4] = {};
     #pragma unroll 4
@@ -976,7 +976,7 @@ kernel void mk_bf16_linear_4x1_vec(device const uchar *w [[buffer(0)]], device f
         float4 a = x[k];
         #pragma unroll
         for (uint j = 0; j < 4; ++j) {
-            float4 b = as_type<float4>(uint4(weights[ulong(j) * stride + k]) << 16);
+            float4 b = as_type<float4>(uint4(ushort4(weights[ulong(j) * stride + k])) << 16);
             for (uint i = 0; i < 4; ++i) partial[j] = fma(a[i], b[i], partial[j]);
         }
     }

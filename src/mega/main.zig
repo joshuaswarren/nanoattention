@@ -231,6 +231,16 @@ fn runMain(init: std.process.Init) !void {
         const eq = std.mem.indexOfScalar(u8, value, '=') orelse return error.InvalidKnob;
         try common.knobs.set(value[0..eq], value[eq + 1 ..]);
     }
+    if (draft_dir) |dd| {
+        if (std.mem.eql(u8, dd, "none") or std.mem.eql(u8, dd, "off")) {
+            draft_dir = null;
+        } else if (std.mem.eql(u8, dd, "auto")) {
+            const sub = try std.fs.path.join(a, &.{ directory, "dflash2" });
+            const cfg_z = try std.fmt.allocPrintSentinel(a, "{s}/config.json", .{sub}, 0);
+            if (std.c.access(cfg_z, 0) != 0) return error.MissingDraftModel;
+            draft_dir = sub;
+        }
+    }
     if (draft_dir != null) common.knobs.d2_gate = false;
     try common.knobs.validate();
 
@@ -411,7 +421,7 @@ fn generate(engine: *exec.Engine, a: std.mem.Allocator, prompt: []const u32, max
         const dt = t2 - t1;
         const mean_acc = if (res.batches == 0) 0.0 else @as(f64, @floatFromInt(res.count)) / @as(f64, @floatFromInt(res.batches));
         const tok_s = if (dt > 0) @as(f64, @floatFromInt(res.count)) / dt else 0.0;
-        std.debug.print("dflash2: prefill={d:.2}ms decode={d:.2}ms ({d:.1} tok/s) tokens={d} batches={d} proposed={d} accepted={d} mean_step={d:.2} draft={d:.2}ms verify={d:.2}ms\n", .{
+        std.debug.print("dflash2: prefill={d:.2}ms decode={d:.2}ms ({d:.1} tok/s) tokens={d} batches={d} proposed={d} accepted={d} mean_step={d:.2} draft={d:.2}ms verify={d:.2}ms", .{
             (t1 - t0) * 1000.0,
             dt * 1000.0,
             tok_s,
@@ -423,6 +433,10 @@ fn generate(engine: *exec.Engine, a: std.mem.Allocator, prompt: []const u32, max
             res.draft_seconds * 1000.0,
             res.verify_seconds * 1000.0,
         });
+        if (res.gear_shifts > 0 or res.ar_bypass_tokens > 0) {
+            std.debug.print(" gear_shifts={d} ar_bypass={d}", .{ res.gear_shifts, res.ar_bypass_tokens });
+        }
+        std.debug.print("\n", .{});
         if (kv_out) |path| _ = try kv_cartridge.save(engine, a, path, kv_dtype, "{}");
         try io.out(try std.json.Stringify.valueAlloc(a, .{ .tokens = out[0..res.count] }, .{}));
         try io.out("\n");
@@ -549,10 +563,12 @@ test {
     _ = @import("inkling2_loop.zig");
     _ = @import("packed.zig");
     _ = @import("knobs.zig");
+    _ = @import("gearbox.zig");
     _ = @import("session.zig");
     _ = @import("kv_cartridge.zig");
     _ = @import("dflash2.zig");
     _ = @import("inkling_vision.zig");
+    _ = @import("exl3.zig");
     _ = @import("kernel_tests.zig");
 }
 test { _ = @import("plan.zig"); }

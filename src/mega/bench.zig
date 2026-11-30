@@ -123,6 +123,8 @@ pub fn runWithDraft(engine: *exec.Engine, a: std.mem.Allocator, input: Input, kn
         var detail: [3]f64 = @splat(0); // decode climb 2: encode, wait, GPU seconds
         var draft_verify_gpu_s: f64 = 0;
         var draft_gpu_s: f64 = 0;
+        var spec_gear_shifts: u32 = 0;
+        var spec_ar_bypass: usize = 0;
         if (draft) |d| {
             const gen = try a.alloc(u32, decode.len);
             const res = try d.decodeGreedy(engine, predictions[0], gen, .{ .stop_on_eos = false, .commit_all = true });
@@ -132,6 +134,8 @@ pub fn runWithDraft(engine: *exec.Engine, a: std.mem.Allocator, input: Input, kn
             spec_accepted = res.accepted;
             draft_verify_gpu_s = res.verify_gpu_seconds;
             draft_gpu_s = res.draft_gpu_seconds;
+            spec_gear_shifts = res.gear_shifts;
+            spec_ar_bypass = res.ar_bypass_tokens;
             if (decode.len > 0) {
                 for (1..decode.len) |idx| {
                     predictions[idx] = gen[idx];
@@ -161,8 +165,8 @@ pub fn runWithDraft(engine: *exec.Engine, a: std.mem.Allocator, input: Input, kn
                 const v_ms = draft_verify_gpu_s * ms;
                 const d_ms = draft_gpu_s * ms;
                 std.debug.print(
-                    "{{\"type\":\"nano_draft_decode_detail\",\"prompt_tokens\":{d},\"batches\":{d},\"wall_ms_per_cycle\":{d:.3},\"verify_gpu_ms_per_cycle\":{d:.3},\"draft_gpu_ms_per_cycle\":{d:.3},\"bubble_ms_per_cycle\":{d:.3},\"dispatches_per_cycle\":{d:.1}}}\n",
-                    .{ input.prompt_tokens, spec_batches, wall_ms, v_ms, d_ms, wall_ms - v_ms - d_ms, @as(f64, @floatFromInt(decode_dispatches)) / nb },
+                    "{{\"type\":\"nano_draft_decode_detail\",\"prompt_tokens\":{d},\"batches\":{d},\"wall_ms_per_cycle\":{d:.3},\"verify_gpu_ms_per_cycle\":{d:.3},\"draft_gpu_ms_per_cycle\":{d:.3},\"bubble_ms_per_cycle\":{d:.3},\"dispatches_per_cycle\":{d:.1},\"gear_shifts\":{d},\"ar_bypass_tokens\":{d}}}\n",
+                    .{ input.prompt_tokens, spec_batches, wall_ms, v_ms, d_ms, wall_ms - v_ms - d_ms, @as(f64, @floatFromInt(decode_dispatches)) / nb, spec_gear_shifts, spec_ar_bypass },
                 );
             } else if (draft == null and decode.len > 0) {
                 const n: f64 = @floatFromInt(decode.len);

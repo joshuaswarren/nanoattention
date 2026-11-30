@@ -62,11 +62,13 @@ pub const State = struct {
 pub const RawWeightDType = enum(u8) { u8, f8_e4m3, f32 };
 
 pub const PackedProjection = struct {
-    payload: WeightId,
-    scales: WeightId,
+    payload: WeightId = 0,
+    scales: WeightId = 0,
     /// Both present for NVFP4; both absent for MXFP8.
     amax: ?WeightId = null,
     denominator: ?WeightId = null,
+    /// Non-null when routed experts for this physical layer use EXL3 storage.
+    exl3_layer: ?u32 = null,
 };
 
 pub const Weight = struct {
@@ -505,6 +507,11 @@ pub const Program = struct {
     }
 
     fn checkPackedProjection(self: Program, bank: PackedProjection, experts: u32, n: usize, k: u32) !void {
+        if (bank.exl3_layer != null) {
+            if (experts == 0 or k % 128 != 0 or n % 128 != 0 or bank.amax != null or bank.denominator != null)
+                return error.InvalidPackedProjection;
+            return;
+        }
         if (bank.amax) |amax| {
             if (k % 16 != 0) return error.InvalidPackedProjection;
             try self.checkPackedTensor(bank.payload, .u8, &.{ experts, n, k / 2 });

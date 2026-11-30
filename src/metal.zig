@@ -3,6 +3,7 @@ extern fn fm_open([*:0]const u8) ?*anyopaque;
 extern fn fm_close(*anyopaque) void;
 extern fn fm_is_m3_ultra(*anyopaque) c_int;
 extern fn fm_device_name(*anyopaque) [*:0]const u8;
+extern fn fm_device_info(*anyopaque, *DeviceInfo) void;
 extern fn fm_error() [*:0]const u8;
 extern fn fm_finish(*anyopaque) c_int;
 extern fn fm_profile_begin(*anyopaque) c_int;
@@ -16,6 +17,16 @@ extern fn fm_resident_write(*anyopaque, *anyopaque) c_int;
 extern fn fm_stats(*anyopaque, *Stats) void;
 
 pub const Stats = extern struct { submissions: u64, dispatches: u64, barriers: u64, gpu_seconds: f64 = 0 };
+pub const DeviceInfo = extern struct {
+    unified_memory_bytes: u64 = 0,
+    working_set_bytes: u64 = 0,
+    gpu_family: u32 = 0,
+    gpu_cores: u32 = 0,
+    cpu_cores: u32 = 0,
+    has_nax: u32 = 0,
+    has_ane: u32 = 0,
+    pad0: u32 = 0,
+};
 
 /// GPU-address ABI, mirrored by Matrix in kernels.metal. Backing resources must be resident.
 pub const Matrix = extern struct {
@@ -36,6 +47,7 @@ extern fn fm_replay_prepare(*anyopaque) c_int;
 extern fn fm_replay_enable(*anyopaque, c_int) c_int;
 extern fn fm_replay_clear(*anyopaque) c_int;
 extern fn fm_dispatch(*anyopaque, [*:0]const u8, [*]const *anyopaque, usize, *const anyopaque, usize, usize, usize) c_int;
+extern fn fm_dispatch_indirect(*anyopaque, [*:0]const u8, [*]const *anyopaque, usize, *const anyopaque, usize, *anyopaque, usize, usize) c_int;
 extern fn fm_map([*:0]const u8, *usize, *usize) ?[*]u8;
 extern fn fm_unmap(*anyopaque, usize) void;
 
@@ -126,6 +138,11 @@ pub const Context = struct {
     pub fn deviceName(self: Context) []const u8 {
         return std.mem.span(fm_device_name(self.handle));
     }
+    pub fn deviceInfo(self: Context) DeviceInfo {
+        var info: DeviceInfo = .{};
+        fm_device_info(self.handle, &info);
+        return info;
+    }
     pub fn deinit(self: Context) void {
         fm_close(self.handle);
     }
@@ -171,6 +188,12 @@ pub const Context = struct {
         var handles: [8]*anyopaque = undefined;
         for (buffers, 0..) |buf, i| handles[i] = buf.handle;
         if (fm_dispatch(self.handle, kernel, &handles, buffers.len, &p, @sizeOf(Params), threads, group) == 0) return failure();
+    }
+    pub fn dispatchIndirect(self: Context, kernel: [:0]const u8, buffers: []const Buffer, p: Params, indirect_buf: Buffer, indirect_off: usize, group: usize) !void {
+        if (buffers.len > 8 or group == 0) return error.InvalidDispatch;
+        var handles: [8]*anyopaque = undefined;
+        for (buffers, 0..) |buf, i| handles[i] = buf.handle;
+        if (fm_dispatch_indirect(self.handle, kernel, &handles, buffers.len, &p, @sizeOf(Params), indirect_buf.handle, indirect_off, group) == 0) return failure();
     }
 };
 

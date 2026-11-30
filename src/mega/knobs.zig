@@ -279,6 +279,8 @@ pub const Knobs = struct {
     lsa_coarse_threshold: u32 = 8192,
     /// Reuse donor loop pass LSA selected block lists across recurrent visits sharing physical weights.
     lsa_cross_loop_reuse: bool = false,
+    /// Enable adaptive runtime gearbox (bucketed attention horizon and online speculative AR-bypass controller).
+    adaptive_gearbox: bool = false,
 
     /// (rows, tokens, half) of every compiled mk_mm_q4 / mk_mm_glu_q4 variant.
     pub const mm_tiles = [_]struct { u32, u32, bool }{.{ 2, 8, true }};

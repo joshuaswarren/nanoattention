@@ -7,6 +7,7 @@ const metal = @import("weights").metal;
 extern fn fm_open([*:0]const u8) ?*anyopaque;
 extern fn fm_error() [*:0]const u8;
 extern fn fm_dispatch(*anyopaque, [*:0]const u8, [*]const *anyopaque, usize, *const anyopaque, usize, usize, usize) c_int;
+extern fn fm_dispatch_indirect(*anyopaque, [*:0]const u8, [*]const *anyopaque, usize, *const anyopaque, usize, *anyopaque, usize, usize) c_int;
 
 /// Mirror of MK in src/mega/kernels.metal.
 pub const Params = extern struct {
@@ -145,6 +146,41 @@ pub const LSAParams = extern struct {
     scale: f32 = 0,
     tile_items: u32 = 0,
 };
+
+/// Mirror of MKExl3 in src/mega/inkling_exl3.metal (104 bytes).
+pub const Exl3Params = extern struct {
+    shared_suh_a: u64 = 0,
+    shared_suh_b: u64 = 0,
+    rows: u32 = 0,
+    row0: u32 = 0,
+    x: u32 = 0,
+    xs: u32 = 0,
+    routes: u32 = 0,
+    rs: u32 = 0,
+    y: u32 = 0,
+    ys: u32 = 0,
+    aux: u32 = 0,
+    aux_s: u32 = 0,
+    aux2: u32 = 0,
+    aux2_s: u32 = 0,
+    k: u32 = 0,
+    n: u32 = 0,
+    experts: u32 = 0,
+    top_k: u32 = 0,
+    flags: u32 = 0,
+    bits: u32 = 0,
+    num_active: u32 = 0,
+    gate_cap: f32 = 0,
+    up_cap: f32 = 0,
+    pad0: u32 = 0,
+};
+pub const exl3_flag_round_bf16: u32 = 1 << 0;
+pub const exl3_flag_x_by_row: u32 = 1 << 1;
+pub const exl3_flag_fuse_down_rot: u32 = 1 << 2;
+pub const exl3_flag_input_bf16: u32 = 1 << 3;
+pub const exl3_flag_shared_a: u32 = 1 << 4;
+pub const exl3_flag_shared_b: u32 = 1 << 5;
+pub const exl3_flag_dual_proj: u32 = 1 << 6;
 pub const flag_round_bf16: u32 = 1;
 pub const flag_has_weight: u32 = 2;
 pub const flag_fast_trig: u32 = 4;
@@ -161,12 +197,13 @@ comptime {
     if (@sizeOf(Params) != 160) @compileError("Params must match MK in kernels.metal");
     if (@sizeOf(Mat) != 48 or @sizeOf(ParamsX) != 160 + 6 * 48 + 16) @compileError("ParamsX must match MKX in fused.metal");
     if (@sizeOf(LSAParams) != 240) @compileError("LSAParams must match MKLSA in inkling_lsa.metal");
+    if (@sizeOf(Exl3Params) != 104) @compileError("Exl3Params must match MKExl3 in inkling_exl3.metal");
 }
 
 pub const lfm_source = @embedFile("kernels.metal") ++ "\n" ++ @embedFile("fused.metal") ++ "\n" ++ @embedFile("decode.metal") ++ "\n" ++ @embedFile("prefill.metal") ++ "\n" ++ @embedFile("mlx.metal") ++
     "\n" ++ @embedFile("mlx2.metal") ++ "\n" ++ @embedFile("decode2.metal") ++ "\n" ++ @embedFile("exact2.metal");
 
-pub const source = @embedFile("kernels.metal") ++ "\n" ++ @embedFile("inkling_plan.metal") ++ "\n" ++ @embedFile("inkling_ops.metal") ++ "\n" ++ @embedFile("inkling_long.metal") ++ "\n" ++ @embedFile("inkling_lsa.metal") ++ "\n" ++ @embedFile("inkling_tiles.metal") ++ "\n" ++ @embedFile("fused.metal") ++ "\n" ++ @embedFile("inkling_fast.metal") ++ "\n" ++ @embedFile("decode.metal") ++ "\n" ++ @embedFile("prefill.metal") ++ "\n" ++ @embedFile("mlx.metal") ++
+pub const source = @embedFile("kernels.metal") ++ "\n" ++ @embedFile("inkling_plan.metal") ++ "\n" ++ @embedFile("inkling_ops.metal") ++ "\n" ++ @embedFile("inkling_long.metal") ++ "\n" ++ @embedFile("inkling_lsa.metal") ++ "\n" ++ @embedFile("inkling_tiles.metal") ++ "\n" ++ @embedFile("fused.metal") ++ "\n" ++ @embedFile("inkling_fast.metal") ++ "\n" ++ @embedFile("inkling_exl3.metal") ++ "\n" ++ @embedFile("decode.metal") ++ "\n" ++ @embedFile("prefill.metal") ++ "\n" ++ @embedFile("mlx.metal") ++
     // second climb: prefill in MLX arithmetic, decode, then exact prefill on the matrix units
     // (exact2.metal uses mk_mlx_sb, so it stays after mlx.metal)
     "\n" ++ @embedFile("mlx2.metal") ++ "\n" ++ @embedFile("decode2.metal") ++ "\n" ++ @embedFile("exact2.metal") ++ "\n" ++ @embedFile("dflash2.metal") ++ "\n" ++ @embedFile("inkling_vision.metal");
@@ -196,7 +233,7 @@ pub fn open() !metal.Context {
 
 pub fn dispatch(ctx: metal.Context, kernel: [:0]const u8, buffers: []const metal.Buffer, p: anytype, threads: usize, group: usize) !void {
     const T = @typeInfo(@TypeOf(p)).pointer.child;
-    comptime if (T != Params and T != ParamsX and T != ExpertParams and T != LSAParams) @compileError("unknown parameter block");
+    comptime if (T != Params and T != ParamsX and T != ExpertParams and T != LSAParams and T != Exl3Params) @compileError("unknown parameter block");
     if (buffers.len > 8 or threads == 0 or group == 0) return error.InvalidDispatch;
     var handles: [8]*anyopaque = undefined;
     for (buffers, 0..) |buf, i| handles[i] = buf.handle;
@@ -204,6 +241,22 @@ pub fn dispatch(ctx: metal.Context, kernel: [:0]const u8, buffers: []const metal
         fm_d2_dispatch(ctx.handle, kernel, &handles, buffers.len, p, @sizeOf(T), threads, group, flags)
     else
         fm_dispatch(ctx.handle, kernel, &handles, buffers.len, p, @sizeOf(T), threads, group);
+    if (ok == 0) {
+        std.debug.print("Metal: {s}\n", .{std.mem.span(fm_error())});
+        return error.MetalFailure;
+    }
+}
+
+pub fn dispatchIndirect(ctx: metal.Context, kernel: [:0]const u8, buffers: []const metal.Buffer, p: anytype, indirect_buf: metal.Buffer, indirect_off: usize, group: usize) !void {
+    const T = @typeInfo(@TypeOf(p)).pointer.child;
+    comptime if (T != Params and T != ParamsX and T != ExpertParams and T != LSAParams and T != Exl3Params) @compileError("unknown parameter block");
+    if (buffers.len > 8 or group == 0) return error.InvalidDispatch;
+    var handles: [8]*anyopaque = undefined;
+    for (buffers, 0..) |buf, i| handles[i] = buf.handle;
+    const ok = if (ctx.nano_dispatch_flags) |flags|
+        fm_d2_dispatch_indirect(ctx.handle, kernel, &handles, buffers.len, p, @sizeOf(T), indirect_buf.handle, indirect_off, group, flags)
+    else
+        fm_dispatch_indirect(ctx.handle, kernel, &handles, buffers.len, p, @sizeOf(T), indirect_buf.handle, indirect_off, group);
     if (ok == 0) {
         std.debug.print("Metal: {s}\n", .{std.mem.span(fm_error())});
         return error.MetalFailure;
@@ -221,6 +274,7 @@ pub fn normThreads(n: u32) u32 {
 // Asynchronous commits and waits (src/metal.m, fm_d2_*): the gated decode
 // (exec.d2GatedForward) and the measurements of `nano d2-probe`.
 extern fn fm_d2_dispatch(*anyopaque, [*:0]const u8, [*]const *anyopaque, usize, *const anyopaque, usize, usize, usize, c_int) c_int;
+extern fn fm_d2_dispatch_indirect(*anyopaque, [*:0]const u8, [*]const *anyopaque, usize, *const anyopaque, usize, *anyopaque, usize, usize, c_int) c_int;
 extern fn fm_d2_commit(*anyopaque) c_int;
 extern fn fm_d2_flush_async(*anyopaque) c_int;
 extern fn fm_d2_drain(*anyopaque, usize) c_int;

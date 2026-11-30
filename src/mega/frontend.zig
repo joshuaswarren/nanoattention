@@ -41,7 +41,7 @@ pub fn build(gpa: std.mem.Allocator, model_type: []const u8, config_bytes: []con
     }
     if (std.mem.eql(u8, model_type, "inkling2_loop")) {
         if (options.sliding_visible != null or options.embed_round != .none) return error.UnsupportedInklingOptions;
-        return inkling2_loop.buildWithOptions(gpa, config_bytes, .{
+        return inkling2_loop.buildForCheckpoint(gpa, config_bytes, .{ .context = checkpoint.context, .has = checkpoint.has }, .{
             .loop_passes = options.loop_passes,
             .loopcd = options.loopcd,
             .loopcd_omega = options.loopcd_omega,

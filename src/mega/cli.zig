@@ -61,7 +61,8 @@ const run_help =
     \\  --loopcd-omega W         LoopCD contrast scale omega >= 0 (default 1.0)
     \\  --loopcd-weak-pass N     1-based weak pass index < loop passes (default 1)
     \\  --nope MODE              Inkling relative position bias ablation: off, global, all
-    \\  --draft PATH             DFlash 2 speculative draft folder (greedy decoding only)
+    \\  --draft PATH             DFlash 2 speculative draft folder (greedy decoding only; auto or none)
+    \\  --no-draft               disable automatic DFlash 2 draft discovery
     \\  --image SOURCE           attach an image path, file://, data:...;base64,..., or http(s):// URL (repeatable)
     \\  --max-image-tokens N     visual token budget per image (default 1024)
     \\  --knobs FILE.json, --knob name=value   engine knobs instead of / over the preset
@@ -192,6 +193,7 @@ const Options = struct {
     loopcd_weak_pass: u32 = 1,
     nope: frontend.NoPeMode = .off,
     draft: ?[]const u8 = null,
+    no_draft: bool = false,
     images: std.ArrayList([]const u8) = .empty,
     max_image_tokens: u32 = inkling_vision.default_max_image_tokens,
     knobs_file: ?[]const u8 = null,
@@ -211,7 +213,7 @@ const Options = struct {
 const generation_options = [_][]const u8{
     "--system",       "--max-tokens",   "--raw",          "--json",               "--stats",           "--think",      "--no-think", "--no-thinking-output",
     "--context",      "--prefill",      "--loop-passes",  "--loopcd",             "--loopcd-omega",    "--loopcd-weak-pass", "--nope",
-    "--draft",        "--image",        "--max-image-tokens", "--knobs",          "--knob",            "--sampling",   "--temperature",
+    "--draft",        "--no-draft",     "--image",        "--max-image-tokens", "--knobs",          "--knob",            "--sampling",   "--temperature",
     "--top-k",        "--top-p",        "--repetition-penalty", "--seed",
 };
 
@@ -315,6 +317,10 @@ fn parseOptions(a: Allocator, command: Command, args: []const []const u8) !Optio
             o.nope = frontend.parseNoPeMode(value) orelse return usageError("--nope is off, global, or all, not \"{s}\"", .{value});
         } else if (eql(name, "--draft")) {
             o.draft = value;
+            o.no_draft = false;
+        } else if (eql(name, "--no-draft")) {
+            o.no_draft = true;
+            o.draft = null;
         } else if (eql(name, "--image")) {
             try o.images.append(a, value);
         } else if (eql(name, "--max-image-tokens")) {
@@ -832,7 +838,7 @@ const Engine = struct {
     sampler: ?sample.Sampler,
 };
 
-fn knobsFor(ctx: *Context, dir: []const u8, o: *const Options) !Knobs {
+fn knobsFor(ctx: *Context, dir: []const u8, o: *const Options, has_draft: bool) !Knobs {
     var preset_bytes: []const u8 = if (o.prefill == .mlx) mlx_preset else exact_preset;
     if (o.knobs_file == null) {
         const cfg_path = try std.fs.path.join(ctx.a, &.{ dir, "config.json" });
@@ -850,9 +856,30 @@ fn knobsFor(ctx: *Context, dir: []const u8, o: *const Options) !Knobs {
         const eq = std.mem.indexOfScalar(u8, value, '=') orelse return usageError("--knob takes name=value, got \"{s}\"", .{value});
         knobs.set(value[0..eq], value[eq + 1 ..]) catch |err| return fail("--knob {s}: {s}", .{ value, @errorName(err) });
     }
-    if (o.draft != null) knobs.d2_gate = false;
+    if (has_draft) knobs.d2_gate = false;
     knobs.validate() catch |err| return fail("knobs: {s}", .{@errorName(err)});
     return knobs;
+}
+
+fn explicitDraftRequested(o: *const Options) bool {
+    if (o.no_draft) return false;
+    const d = o.draft orelse return false;
+    return !eql(d, "none") and !eql(d, "off");
+}
+
+fn resolveDraftDir(a: Allocator, dir: []const u8, o: *const Options, is_greedy: bool) !?[]const u8 {
+    if (o.no_draft) return null;
+    if (o.draft) |d| {
+        if (eql(d, "none") or eql(d, "off")) return null;
+        if (eql(d, "auto")) {
+            const dd = try std.fs.path.join(a, &.{ dir, "dflash2" });
+            return if (exists(a, dd, "config.json")) dd else fail("no bundled draft in {s}/dflash2", .{dir});
+        }
+        return d;
+    }
+    if (!is_greedy) return null;
+    const dd = try std.fs.path.join(a, &.{ dir, "dflash2" });
+    return if (exists(a, dd, "config.json")) dd else null;
 }
 
 fn samplingFor(ctx: *Context, dir: []const u8, o: *const Options) !sample.Params {
@@ -871,8 +898,8 @@ fn samplingFor(ctx: *Context, dir: []const u8, o: *const Options) !sample.Params
     return p;
 }
 
-fn loadEngine(ctx: *Context, dir: []const u8, o: *const Options) !*loader.Loaded {
-    const knobs = try knobsFor(ctx, dir, o);
+fn loadEngine(ctx: *Context, dir: []const u8, o: *const Options, has_draft: bool) !*loader.Loaded {
+    const knobs = try knobsFor(ctx, dir, o, has_draft);
     if (o.context == 0) return usageError("--context must be positive", .{});
     return loader.load(ctx.gpa, ctx.a, dir, knobs, o.context, .{
         .loop_passes = o.loop_passes,
@@ -883,10 +910,17 @@ fn loadEngine(ctx: *Context, dir: []const u8, o: *const Options) !*loader.Loaded
     }) catch |err| fail("cannot load {s}: {s}", .{ dir, @errorName(err) });
 }
 
-fn loadDraft(ctx: *Context, engine: *const exec.Engine, o: *const Options) !?*dflash2.Draft {
-    const dd = o.draft orelse return null;
-    if (engine.batch < 8 and o.context >= 8) return fail("--draft requires batch >= 8 (check --knobs)", .{});
-    return dflash2.Draft.init(ctx.gpa, engine, dd) catch |err| return fail("cannot load draft {s}: {s}", .{ dd, @errorName(err) });
+fn loadDraft(ctx: *Context, engine: *const exec.Engine, o: *const Options, draft_dir: ?[]const u8) !?*dflash2.Draft {
+    const dd = draft_dir orelse return null;
+    const explicit = explicitDraftRequested(o);
+    if (engine.batch < 8 and o.context >= 8) {
+        if (explicit) return fail("--draft requires batch >= 8 (check --knobs)", .{});
+        return null;
+    }
+    return dflash2.Draft.init(ctx.gpa, engine, dd) catch |err| {
+        if (explicit) return fail("cannot load draft {s}: {s}", .{ dd, @errorName(err) });
+        return null;
+    };
 }
 
 fn loadVision(ctx: *Context, dir: []const u8, loaded: *const loader.Loaded, required: bool) !?inkling_vision.VisionEncoder {
@@ -996,14 +1030,15 @@ fn cmdRun(ctx: *Context, dir: []const u8, o: *Options) !void {
     var template: ?chat.Template = null;
     if (!o.raw) template = try templateFor(ctx, dir);
     const params = try samplingFor(ctx, dir, o);
-    if (o.draft != null and !params.greedy()) return usageError("--draft requires greedy decoding (omit sampling flags)", .{});
+    if (explicitDraftRequested(o) and !params.greedy()) return usageError("--draft requires greedy decoding (omit sampling flags)", .{});
+    const draft_dir = try resolveDraftDir(ctx.a, dir, o, params.greedy());
 
-    const loaded = try loadEngine(ctx, dir, o);
+    const loaded = try loadEngine(ctx, dir, o, draft_dir != null);
     defer {
         loaded.deinit();
         ctx.gpa.destroy(loaded);
     }
-    const draft = try loadDraft(ctx, &loaded.engine, o);
+    const draft = try loadDraft(ctx, &loaded.engine, o, draft_dir);
     defer if (draft) |d| d.deinit();
     var vision = try loadVision(ctx, dir, loaded, o.images.items.len > 0);
     defer if (vision) |*v| v.deinit();
@@ -1101,13 +1136,14 @@ fn cmdChat(ctx: *Context, dir: []const u8, o: *Options) !void {
     defer tok.deinit();
     const template = try templateFor(ctx, dir);
     const params = try samplingFor(ctx, dir, o);
-    if (o.draft != null and !params.greedy()) return usageError("--draft requires greedy decoding (omit sampling flags)", .{});
-    const loaded = try loadEngine(ctx, dir, o);
+    if (explicitDraftRequested(o) and !params.greedy()) return usageError("--draft requires greedy decoding (omit sampling flags)", .{});
+    const draft_dir = try resolveDraftDir(ctx.a, dir, o, params.greedy());
+    const loaded = try loadEngine(ctx, dir, o, draft_dir != null);
     defer {
         loaded.deinit();
         ctx.gpa.destroy(loaded);
     }
-    const draft = try loadDraft(ctx, &loaded.engine, o);
+    const draft = try loadDraft(ctx, &loaded.engine, o, draft_dir);
     defer if (draft) |d| d.deinit();
     var vision = try loadVision(ctx, dir, loaded, o.images.items.len > 0);
     defer if (vision) |*v| v.deinit();
@@ -1293,6 +1329,14 @@ test "options: model-free parsing, values, unknown options" {
     try std.testing.expectError(error.Usage, parseOptions(a, .run, &.{ "hi", "--max-image-tokens", "0" }));
     const drc = try parseOptions(a, .chat, &.{"--draft=/tmp/draft"});
     try std.testing.expectEqualStrings("/tmp/draft", drc.draft.?);
+    try std.testing.expect(!drc.no_draft);
+    const dnd = try parseOptions(a, .run, &.{ "hi", "--draft", "/tmp/draft", "--no-draft" });
+    try std.testing.expect(dnd.no_draft and dnd.draft == null and !explicitDraftRequested(&dnd));
+    const dau = try parseOptions(a, .run, &.{ "hi", "--no-draft", "--draft=auto" });
+    try std.testing.expect(!dau.no_draft and explicitDraftRequested(&dau));
+    const dnone = try parseOptions(a, .run, &.{ "hi", "--draft=none" });
+    try std.testing.expect(!explicitDraftRequested(&dnone));
+    try std.testing.expectEqual(@as(?[]const u8, null), try resolveDraftDir(a, "/tmp", &dnone, true));
     try std.testing.expectError(error.Usage, parseOptions(a, .tokenize, &.{ "--draft", "/tmp/draft" }));
     try std.testing.expectError(error.Usage, parseOptions(a, .run, &.{ "--loop-passes", "0" }));
     try std.testing.expectError(error.Usage, parseOptions(a, .run, &.{ "--loopcd", "invalid" }));

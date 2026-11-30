@@ -2,8 +2,12 @@
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #include <TargetConditionals.h>
+#if TARGET_OS_OSX
+#import <IOKit/IOKitLib.h>
+#endif
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <sys/sysctl.h>
 #include <fcntl.h>
 #include <unistd.h>
 #include <stdio.h>
@@ -258,6 +262,57 @@ const char *fm_device_name(void *context) {
     return c->device.name.UTF8String ?: "unknown";
 }
 
+typedef struct {
+    uint64_t unified_memory_bytes;
+    uint64_t working_set_bytes;
+    uint32_t gpu_family;
+    uint32_t gpu_cores;
+    uint32_t cpu_cores;
+    uint32_t has_nax;
+    uint32_t has_ane;
+    uint32_t pad0;
+} FMDeviceInfo;
+
+void fm_device_info(void *context, FMDeviceInfo *out) {
+    FMContext *c = context;
+    memset(out, 0, sizeof(*out));
+    if (!c || !c->device) return;
+    if (@available(macOS 14.0, iOS 17.0, *)) {
+        if ([c->device supportsFamily:MTLGPUFamilyApple9]) out->gpu_family = 9;
+        else if ([c->device supportsFamily:MTLGPUFamilyApple8]) out->gpu_family = 8;
+        else if ([c->device supportsFamily:MTLGPUFamilyApple7]) out->gpu_family = 7;
+    } else if (@available(macOS 13.0, iOS 16.0, *)) {
+        if ([c->device supportsFamily:MTLGPUFamilyApple8]) out->gpu_family = 8;
+        else if ([c->device supportsFamily:MTLGPUFamilyApple7]) out->gpu_family = 7;
+    }
+    const char *dname = c->device.name.UTF8String ?: "";
+    out->has_nax = (strstr(dname, "M5") != NULL) ? 1u : 0u;
+#if !TARGET_OS_SIMULATOR
+    out->has_ane = c->device.hasUnifiedMemory ? 1u : 0u;
+#endif
+    uint64_t memsize = 0;
+    size_t sz = sizeof(memsize);
+    if (sysctlbyname("hw.memsize", &memsize, &sz, NULL, 0) == 0) out->unified_memory_bytes = memsize;
+    out->working_set_bytes = (uint64_t)c->device.recommendedMaxWorkingSetSize;
+    uint32_t ncpu = 0;
+    sz = sizeof(ncpu);
+    if (sysctlbyname("hw.ncpu", &ncpu, &sz, NULL, 0) == 0) out->cpu_cores = ncpu;
+#if TARGET_OS_OSX
+    io_service_t accel = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("AGXAccelerator"));
+    if (accel) {
+        CFTypeRef prop = IORegistryEntryCreateCFProperty(accel, CFSTR("gpu-core-count"), kCFAllocatorDefault, 0);
+        if (prop) {
+            if (CFGetTypeID(prop) == CFNumberGetTypeID()) {
+                int32_t val = 0;
+                if (CFNumberGetValue((CFNumberRef)prop, kCFNumberSInt32Type, &val) && val > 0) out->gpu_cores = (uint32_t)val;
+            }
+            CFRelease(prop);
+        }
+        IOObjectRelease(accel);
+    }
+#endif
+}
+
 void *fm_open(const char *source) {
     FMContext *c = calloc(1, sizeof(*c));
     if (!c) return NULL;
@@ -456,7 +511,8 @@ void *fm_contents(void *buffer) { return [(id<MTLBuffer>)buffer contents]; }
 void fm_release(void *buffer) { [(id<MTLBuffer>)buffer release]; }
 
 static int dispatch_impl(void *opaque, const char *name, void *const *buffers, size_t count,
-                const void *params, size_t param_size, size_t threads, size_t group) {
+                const void *params, size_t param_size, size_t threads, size_t group,
+                void *indirect_buf, size_t indirect_off) {
     FMContext *c = opaque;
     if (!c->batch_pool) c->batch_pool = [[NSAutoreleasePool alloc] init];
     uint32_t hash = 2166136261u;
@@ -499,9 +555,11 @@ static int dispatch_impl(void *opaque, const char *name, void *const *buffers, s
             entry->pipeline = pipeline;
         }
     }
-    if (group > pipeline.maxTotalThreadsPerThreadgroup) { fail(@"Invalid threadgroup size"); return 0; }
-    if (c->replay && c->replay->active)
+    if (group == 0 || group > pipeline.maxTotalThreadsPerThreadgroup) { fail(@"Invalid threadgroup size"); return 0; }
+    if (c->replay && c->replay->active) {
+        if (indirect_buf) { fail(@"Indirect dispatch is not supported in replay mode"); return 0; }
         return replay_record(c, pipeline, buffers, count, params, param_size, threads, group);
+    }
     id<MTLCounterSampleBuffer> samples = nil;
     NSUInteger sample_index = 0;
     if (c->profile && c->profile->method != FMProfileCommand) {
@@ -531,7 +589,13 @@ static int dispatch_impl(void *opaque, const char *name, void *const *buffers, s
     [encoder setBytes:params length:param_size atIndex:8];
     if (samples && c->profile->method == FMProfileDispatch)
         [encoder sampleCountersInBuffer:samples atSampleIndex:sample_index withBarrier:YES];
-    [encoder dispatchThreads:MTLSizeMake(threads, 1, 1) threadsPerThreadgroup:MTLSizeMake(group, 1, 1)];
+    if (indirect_buf) {
+        [encoder dispatchThreadgroupsWithIndirectBuffer:(id<MTLBuffer>)indirect_buf
+                                   indirectBufferOffset:indirect_off
+                                  threadsPerThreadgroup:MTLSizeMake(group, 1, 1)];
+    } else {
+        [encoder dispatchThreads:MTLSizeMake(threads, 1, 1) threadsPerThreadgroup:MTLSizeMake(group, 1, 1)];
+    }
     if (samples && c->profile->method == FMProfileDispatch)
         [encoder sampleCountersInBuffer:samples atSampleIndex:sample_index + 1 withBarrier:YES];
     c->has_dispatch = 1;
@@ -554,7 +618,7 @@ static int dispatch_impl(void *opaque, const char *name, void *const *buffers, s
 
 int fm_dispatch(void *opaque, const char *name, void *const *buffers, size_t count,
                 const void *params, size_t param_size, size_t threads, size_t group) {
-    int ok = dispatch_impl(opaque, name, buffers, count, params, param_size, threads, group);
+    int ok = dispatch_impl(opaque, name, buffers, count, params, param_size, threads, group, NULL, 0);
     FMContext *c = opaque;
     if (!ok && c->replay && c->replay->active) {
         // No ICB dispatch executes until finish. Never submit a partial frame.
@@ -562,6 +626,11 @@ int fm_dispatch(void *opaque, const char *name, void *const *buffers, size_t cou
         c->has_dispatch = 0;
     }
     return ok;
+}
+
+int fm_dispatch_indirect(void *opaque, const char *name, void *const *buffers, size_t count,
+                         const void *params, size_t param_size, void *indirect_buf, size_t indirect_off, size_t group) {
+    return dispatch_impl(opaque, name, buffers, count, params, param_size, 0, group, indirect_buf, indirect_off);
 }
 
 void *fm_map(const char *path, size_t *length, size_t *mapped_length) {
@@ -617,7 +686,24 @@ int fm_d2_dispatch(void *opaque, const char *name, void *const *buffers, size_t 
         reset_encoder_bindings(c);
     }
     if (!(flags & FM_D2_BARRIER)) c->has_dispatch = 0;
-    return dispatch_impl(opaque, name, buffers, count, params, param_size, threads, group);
+    return dispatch_impl(opaque, name, buffers, count, params, param_size, threads, group, NULL, 0);
+}
+
+int fm_d2_dispatch_indirect(void *opaque, const char *name, void *const *buffers, size_t count,
+                            const void *params, size_t param_size, void *indirect_buf, size_t indirect_off,
+                            size_t group, int flags) {
+    FMContext *c = opaque;
+    if (c->profile || c->replay)
+        return fm_dispatch_indirect(opaque, name, buffers, count, params, param_size, indirect_buf, indirect_off, group);
+    if (!c->encoder && (flags & FM_D2_CONCURRENT)) {
+        if (!c->batch_pool) c->batch_pool = [[NSAutoreleasePool alloc] init];
+        if (!c->command) c->command = [[c->queue commandBuffer] retain];
+        c->encoder = [[c->command computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent] retain];
+        if (!c->encoder) { fail(@"Cannot create compute encoder"); return 0; }
+        reset_encoder_bindings(c);
+    }
+    if (!(flags & FM_D2_BARRIER)) c->has_dispatch = 0;
+    return dispatch_impl(opaque, name, buffers, count, params, param_size, 0, group, indirect_buf, indirect_off);
 }
 
 // Commit the open command buffer without waiting; it joins the pending list.

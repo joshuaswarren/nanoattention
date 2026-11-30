@@ -102,6 +102,7 @@ pub const WeightInfo = struct {
     /// Affine group size (0 for dense weights).
     group: u32 = 0,
     dense: bool = false,
+    block_fp8: bool = false,
 };
 
 fn overlaps(a: ir.View, b: ir.View) bool {
@@ -658,7 +659,7 @@ fn matchControllerMergeOps(p: *const ir.Program, info: []const WeightInfo, i: u3
         .inkling_message_merge => |v| v,
         else => return null,
     };
-    if (info[l0.w].q4 or !info[l0.w].dense or info[l1.w].q4 or !info[l1.w].dense) return null;
+    if (info[l0.w].q4 or !info[l0.w].dense or info[l0.w].block_fp8 or info[l1.w].q4 or !info[l1.w].dense or info[l1.w].block_fp8) return null;
     if (!l0.input_bf16 or !l1.input_bf16 or !sameView(l0.x, l1.x)) return null;
     if (l0.out.state != l1.out.state or l0.out.state != m.gates.state) return null;
     if (l0.out.width != l1.out.width or l0.out.width != m.out.width or m.gates.width != 2 * l0.out.width) return null;
@@ -708,7 +709,7 @@ fn matchBf16Projections(p: *const ir.Program, info: []const WeightInfo, i: u32) 
     var round_mask: u32 = 0;
     while (count < 6 and cursor < p.ops.len and sameSide(p, i, cursor - i + 1)) {
         const l = linearOf(p.ops[cursor]) orelse break;
-        if (info[l.w].q4 or !info[l.w].dense or info[l.w].buffer != info[l0.w].buffer or !l.input_bf16) break;
+        if (info[l.w].q4 or !info[l.w].dense or info[l.w].block_fp8 != info[l0.w].block_fp8 or info[l.w].buffer != info[l0.w].buffer or !l.input_bf16) break;
         if (!sameView(l.x, l0.x) or l.out.width % 4 != 0) break;
         var clash = overlaps(l.out, l0.x);
         for (outs[0..count]) |prev| clash = clash or overlaps(prev, l.out);

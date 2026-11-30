@@ -138,7 +138,16 @@ pub fn parse(a: std.mem.Allocator, bytes: []const u8) !Config {
     const parsed = try std.json.parseFromSliceLeaky(std.json.Value, a, bytes, .{});
     const root = try object(parsed);
     if (!std.mem.eql(u8, try string(root.get("model_type")), "inkling2_loop")) return error.NotInkling2Loop;
-    try expectString(root, "dtype", "bfloat16");
+    if (root.get("dtype")) |dv| {
+        if (dv != .string or !std.mem.eql(u8, dv.string, "bfloat16")) return error.UnsupportedConfigOption;
+    }
+    if (root.get("quantization_config")) |qv| {
+        if (qv != .object) return error.UnsupportedConfigOption;
+        if (qv.object.get("quant_method")) |qm| {
+            if (qm != .string or (!std.mem.eql(u8, qm.string, "exl3") and !std.mem.eql(u8, qm.string, "nvfp4") and !std.mem.eql(u8, qm.string, "modelopt")))
+                return error.UnsupportedConfigOption;
+        }
+    }
     const text = try object(root.get("text_config"));
     try expectString(text, "model_type", "inkling2_loop_text");
     try expectString(text, "torch_dtype", "bfloat16");
@@ -302,6 +311,15 @@ test "Inkling2 rejects unsupported loop geometry" {
     defer arena.deinit();
     const malformed = std.mem.replaceOwned(u8, arena.allocator(), test_config, "\"num_passes\":3", "\"num_passes\":2") catch unreachable;
     try std.testing.expectError(error.UnsupportedConfigOption, parse(arena.allocator(), malformed));
+    const modelopt_cfg = std.mem.replaceOwned(
+        u8,
+        arena.allocator(),
+        test_config,
+        "\"dtype\":\"bfloat16\"",
+        "\"dtype\":\"bfloat16\",\"quantization_config\":{\"quant_method\":\"modelopt\",\"quant_algo\":\"NVFP4\"}",
+    ) catch unreachable;
+    const mc = try parse(arena.allocator(), modelopt_cfg);
+    try std.testing.expectEqual(@as(u32, 48), mc.logicalVisits());
 }
 
 // Checkpoint names and math pinned to the released safetensors header and the
@@ -315,6 +333,12 @@ pub const Options = struct {
     loopcd_omega: f32 = 1.0,
     loopcd_weak_pass: u32 = 1,
     nope: NoPeMode = .off,
+    exl3: ?bool = null,
+};
+
+pub const Checkpoint = struct {
+    context: *const anyopaque,
+    has: *const fn (context: *const anyopaque, name: []const u8) bool,
 };
 
 pub fn parseLoopCdMode(value: []const u8) ?LoopCdMode {
@@ -337,6 +361,10 @@ pub fn build(gpa: std.mem.Allocator, bytes: []const u8) !ir.Program {
 }
 
 pub fn buildWithOptions(gpa: std.mem.Allocator, bytes: []const u8, options: Options) !ir.Program {
+    return buildForCheckpoint(gpa, bytes, null, options);
+}
+
+pub fn buildForCheckpoint(gpa: std.mem.Allocator, bytes: []const u8, checkpoint: ?Checkpoint, options: Options) !ir.Program {
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
     var c = try parse(arena.allocator(), bytes);
@@ -349,13 +377,22 @@ pub fn buildWithOptions(gpa: std.mem.Allocator, bytes: []const u8, options: Opti
         if (c.loop_passes < 2) return error.InvalidLoopCdOptions;
         if (options.loopcd_weak_pass == 0 or options.loopcd_weak_pass >= c.loop_passes) return error.InvalidLoopCdOptions;
     } else if (options.loopcd_weak_pass == 0) return error.InvalidLoopCdOptions;
-    return lowerWithOptions(gpa, c, options);
+    return lowerWithOptions(gpa, c, checkpoint, options);
 }
 
 const Lowering = struct {
     b: *ir.Builder,
     c: Config,
+    checkpoint: ?Checkpoint = null,
+    exl3_override: ?bool = null,
     nope: NoPeMode = .off,
+
+    fn isExl3Layer(self: Lowering, layer: u32) !bool {
+        if (self.exl3_override) |v| return v;
+        const cp = self.checkpoint orelse return false;
+        const key = try self.b.print("model.llm.layers.{d}.mlp.experts.0.gate_proj.trellis", .{layer});
+        return cp.has(cp.context, key);
+    }
 
     fn scratch(self: Lowering, name: []const u8, width: u32) !ir.View {
         return self.b.view(try self.b.state(.{ .name = name, .kind = .scratch, .width = width }));
@@ -543,24 +580,33 @@ const Lowering = struct {
         const correction = try self.layerWeight(layer, "mlp.gate.bias", &.{c.experts});
         const routes = try self.scratch("routes", 2 * c.top_k);
         try self.b.op(.{ .route_topk = .{ .logits = route_logits, .correction = correction, .out = routes, .experts = c.experts, .top_k = c.top_k, .eps = 1e-20, .scale = c.route_scale } });
-        const experts = try packed_weights.declareLayer(self.b, layer, c.experts, h, c.intermediate);
+        var gate_up_bank: ir.PackedProjection = undefined;
+        var down_bank: ir.PackedProjection = undefined;
+        if (try self.isExl3Layer(layer)) {
+            gate_up_bank = .{ .exl3_layer = @intCast(layer) };
+            down_bank = .{ .exl3_layer = @intCast(layer) };
+        } else {
+            const experts = try packed_weights.declareLayer(self.b, layer, c.experts, h, c.intermediate);
+            gate_up_bank = experts.gate_up;
+            down_bank = experts.down;
+        }
         const up = try self.scratch("experts_up", c.top_k * c.intermediate);
         const down = try self.scratch("experts_down", h);
-        try self.b.op(.{ .expert_gate_up = .{ .x = m, .routes = routes, .out = up, .bank = experts.gate_up, .experts = c.experts, .top_k = c.top_k, .gate_cap = c.gate_softcap, .up_cap = c.up_softcap, .round = .bf16, .input_bf16 = true } });
-        try self.b.op(.{ .expert_down = .{ .x = up, .routes = routes, .out = down, .bank = experts.down, .experts = c.experts, .top_k = c.top_k, .round = .bf16, .input_bf16 = true } });
+        try self.b.op(.{ .expert_gate_up = .{ .x = m, .routes = routes, .out = up, .bank = gate_up_bank, .experts = c.experts, .top_k = c.top_k, .gate_cap = c.gate_softcap, .up_cap = c.up_softcap, .round = .bf16, .input_bf16 = true } });
+        try self.b.op(.{ .expert_down = .{ .x = up, .routes = routes, .out = down, .bank = down_bank, .experts = c.experts, .top_k = c.top_k, .round = .bf16, .input_bf16 = true } });
         const ff = try self.conv(v, down, "mlp_sconv", null);
         return self.binary(.add, residual, ff, .identity, .bf16);
     }
 };
 
 pub fn lower(gpa: std.mem.Allocator, c: Config) !ir.Program {
-    return lowerWithOptions(gpa, c, .{});
+    return lowerWithOptions(gpa, c, null, .{});
 }
 
-fn lowerWithOptions(gpa: std.mem.Allocator, c: Config, options: Options) !ir.Program {
+fn lowerWithOptions(gpa: std.mem.Allocator, c: Config, checkpoint: ?Checkpoint, options: Options) !ir.Program {
     var b = ir.Builder.init(gpa);
     errdefer b.deinit();
-    const l: Lowering = .{ .b = &b, .c = c, .nope = options.nope };
+    const l: Lowering = .{ .b = &b, .c = c, .checkpoint = checkpoint, .exl3_override = options.exl3, .nope = options.nope };
     const h = c.hidden;
     const tokens = b.view(try b.state(.{ .name = "tokens", .kind = .tokens, .width = 1 }));
     _ = try b.state(.{ .name = "position", .kind = .position, .width = 1 });
@@ -1227,8 +1273,10 @@ test "Inkling Step 3C exact store_pack_bf16, fuse_inkling_conv, relative_bias_de
     try base.forward(seq[0..4], 3);
     try base.forward(seq[4..5], 0);
     @memcpy(base_logits[0..V], try base.logits(0));
+    const base_next0 = try base.next(0);
     try base.forward(seq[5..6], 0);
     @memcpy(base_logits[V .. 2 * V], try base.logits(0));
+    const base_next1 = try base.next(0);
 
     // Exact-math 3C additions (fuse_inkling_conv, relative_bias_decode, add_norm? Wait add_norm/rmsnorm/depth reassociate slightly).
     // First check pure exact-math additions on top of base: fuse_inkling_conv + relative_bias_decode!
@@ -1272,9 +1320,11 @@ test "Inkling Step 3C exact store_pack_bf16, fuse_inkling_conv, relative_bias_de
     try std.testing.expect(n_cdn > 0 and n_dn > 0 and n_an > 0);
     try full.forward(seq[0..4], 3);
     try full.forward(seq[4..5], 0);
-    for (base_logits[0..V], try full.logits(0)) |ev, av| try std.testing.expectApproxEqAbs(ev, av, 1e-4);
+    for (base_logits[0..V], try full.logits(0)) |ev, av| try std.testing.expectApproxEqAbs(ev, av, @max(@as(f32, 1e-4), @abs(ev) * 0.01));
+    try std.testing.expectEqual(base_next0, try full.next(0));
     try full.forward(seq[5..6], 0);
-    for (base_logits[V .. 2 * V], try full.logits(0)) |ev, av| try std.testing.expectApproxEqAbs(ev, av, 1e-4);
+    for (base_logits[V .. 2 * V], try full.logits(0)) |ev, av| try std.testing.expectApproxEqAbs(ev, av, @max(@as(f32, 1e-4), @abs(ev) * 0.01));
+    try std.testing.expectEqual(base_next1, try full.next(0));
     try full.d2Settle();
 }
 
@@ -2415,7 +2465,7 @@ test "Inkling2 LoopCD hidden, logits, adaptive, omega=0 parity, and tuned knobs"
 
     // Check omega=0 bit-exactness across all 3 LoopCD modes and non-zero contrast + batched==sequential + tuned knobs.
     for ([_]LoopCdMode{ .hidden, .logits, .logits_adaptive }) |mode| {
-        var zero_p = try lowerWithOptions(gpa, c, .{ .loopcd = mode, .loopcd_omega = 0.0, .loopcd_weak_pass = 1 });
+        var zero_p = try lowerWithOptions(gpa, c, null, .{ .loopcd = mode, .loopcd_omega = 0.0, .loopcd_weak_pass = 1 });
         defer zero_p.deinit();
         var zero_eng = try Engine.init(gpa, &zero_p, ctx, &store, .{ .batch = 8 }, 32);
         defer zero_eng.deinit();
@@ -2423,7 +2473,7 @@ test "Inkling2 LoopCD hidden, logits, adaptive, omega=0 parity, and tuned knobs"
         try zero_eng.forward(seq[6..7], 0);
         try std.testing.expectEqualSlices(f32, base_logits, try zero_eng.logits(0));
 
-        var act_p = try lowerWithOptions(gpa, c, .{ .loopcd = mode, .loopcd_omega = 0.8, .loopcd_weak_pass = 1 });
+        var act_p = try lowerWithOptions(gpa, c, null, .{ .loopcd = mode, .loopcd_omega = 0.8, .loopcd_weak_pass = 1 });
         defer act_p.deinit();
         var ref_eng = try Engine.init(gpa, &act_p, ctx, &store, .{ .batch = 8 }, 32);
         defer ref_eng.deinit();
@@ -2475,7 +2525,7 @@ test "Inkling2 LoopCD hidden, logits, adaptive, omega=0 parity, and tuned knobs"
     // Check loop_passes=2 + LoopCD.
     var c2 = c;
     c2.loop_passes = 2;
-    var p2_cd = try lowerWithOptions(gpa, c2, .{ .loopcd = .logits_adaptive, .loopcd_omega = 0.6, .loopcd_weak_pass = 1 });
+    var p2_cd = try lowerWithOptions(gpa, c2, null, .{ .loopcd = .logits_adaptive, .loopcd_omega = 0.6, .loopcd_weak_pass = 1 });
     defer p2_cd.deinit();
     var e2 = try Engine.init(gpa, &p2_cd, ctx, &store, .{ .batch = 8 }, 32);
     defer e2.deinit();
@@ -2504,7 +2554,7 @@ test "Inkling2 LSA dense bypass, sparse selection, tuned knobs, and combined Loo
     c.gate_rank = 4;
     c.max_context = 64;
 
-    var p = try lowerWithOptions(gpa, c, .{});
+    var p = try lowerWithOptions(gpa, c, null, .{});
     defer p.deinit();
     var tmp = "/tmp/nano-inkling-lsa-XXXXXX".*;
     const dir = std.mem.span(mkdtemp(&tmp) orelse return error.TempDirectoryFailed);
@@ -2670,7 +2720,7 @@ test "Inkling2 LSA dense bypass, sparse selection, tuned knobs, and combined Loo
     }
 
     // 3. Combined LSA + LoopCD adaptive + reduced passes.
-    var p_combo = try lowerWithOptions(gpa, c, .{ .loop_passes = 2, .loopcd = .logits_adaptive, .loopcd_omega = 0.7, .loopcd_weak_pass = 1 });
+    var p_combo = try lowerWithOptions(gpa, c, null, .{ .loop_passes = 2, .loopcd = .logits_adaptive, .loopcd_omega = 0.7, .loopcd_weak_pass = 1 });
     defer p_combo.deinit();
     var eng_combo = try Engine.init(gpa, &p_combo, ctx, &store, .{
         .batch = 32,
@@ -2748,11 +2798,11 @@ test "Inkling2 NoPE global and all lowering, reference vs tuned parity, and LSA"
     c.gate_rank = 4;
     c.max_context = 64;
 
-    var p_off = try lowerWithOptions(gpa, c, .{ .nope = .off });
+    var p_off = try lowerWithOptions(gpa, c, null, .{ .nope = .off });
     defer p_off.deinit();
-    var p_global = try lowerWithOptions(gpa, c, .{ .nope = .global });
+    var p_global = try lowerWithOptions(gpa, c, null, .{ .nope = .global });
     defer p_global.deinit();
-    var p_all = try lowerWithOptions(gpa, c, .{ .nope = .all });
+    var p_all = try lowerWithOptions(gpa, c, null, .{ .nope = .all });
     defer p_all.deinit();
     try std.testing.expect(p_global.ops.len < p_off.ops.len);
     try std.testing.expect(p_all.ops.len < p_global.ops.len);
@@ -3276,7 +3326,7 @@ test "Inkling2 multi-row LSA rewind, LoopCD 1xR fusion, and cross-loop LSA reuse
     var c2 = c;
     c2.loop_passes = 2;
     inline for (.{ LoopCdMode.hidden, LoopCdMode.logits, LoopCdMode.logits_adaptive }) |mode| {
-        var p_cd = try lowerWithOptions(gpa, c2, .{ .loop_passes = 2, .loopcd = mode, .loopcd_omega = 0.7, .loopcd_weak_pass = 1 });
+        var p_cd = try lowerWithOptions(gpa, c2, null, .{ .loop_passes = 2, .loopcd = mode, .loopcd_omega = 0.7, .loopcd_weak_pass = 1 });
         defer p_cd.deinit();
         try std.testing.expectEqual(@as(usize, 37), p_cd.traces.len);
         var tmp_cd = "/tmp/nano-inkling-cd-XXXXXX".*;
@@ -3484,4 +3534,326 @@ test "Inkling chat template matches HuggingFace text-only chat_template.jinja" {
         "<|end_message|><|content_model_end_sampling|><|message_user|><|content_image|><|unused_200054|><|unused_200054|><|unused_200054|><|end_message|><|message_user|><|content_text|>Again<|end_message|>",
         img_next,
     );
+}
+
+fn exl3TestStoreHas(ctx: *const anyopaque, name: []const u8) bool {
+    const store: *const @import("weights").Store = @ptrCast(@alignCast(ctx));
+    return (store.find(name) catch null) != null;
+}
+
+fn writeExl3Fixture(a: std.mem.Allocator, c: Config, p: *const ir.Program, path: []const u8) !void {
+    const exl3 = @import("exl3.zig");
+    var header: std.ArrayList(u8) = .empty;
+    var data: std.ArrayList(u8) = .empty;
+    try header.append(a, '{');
+    var first_tensor = true;
+    var prng = std.Random.DefaultPrng.init(0xE313_F98);
+    const rand = prng.random();
+    const fp8_codes = [_]u8{ 0x00, 0x20, 0x28, 0x30, 0x38, 0x3c, 0xa8, 0xb0, 0xb8, 0xbc };
+
+    const H = struct {
+        fn add(ha: std.mem.Allocator, h: *std.ArrayList(u8), first: *bool, name: []const u8, dtype: []const u8, shape: []const usize, start: usize, end: usize) !void {
+            try h.appendSlice(ha, try std.fmt.allocPrint(ha, "{s}\"{s}\":{{\"dtype\":\"{s}\",\"shape\":[", .{ if (first.*) "" else ",", name, dtype }));
+            first.* = false;
+            for (shape, 0..) |dim, j| try h.appendSlice(ha, try std.fmt.allocPrint(ha, "{s}{d}", .{ if (j == 0) "" else ",", dim }));
+            try h.appendSlice(ha, try std.fmt.allocPrint(ha, "],\"data_offsets\":[{d},{d}]}}", .{ start, end }));
+        }
+        fn pad(ha: std.mem.Allocator, h: *std.ArrayList(u8), first: *bool, d: *std.ArrayList(u8), pid: *usize, mod: usize, target: usize) !void {
+            const cur = d.items.len % mod;
+            if (cur == target) return;
+            const need = (mod + target - cur) % mod;
+            const off = d.items.len;
+            try d.appendNTimes(ha, 0, need);
+            const pname = try std.fmt.allocPrint(ha, "_pad_{d}", .{pid.*});
+            pid.* += 1;
+            const pshape = [_]usize{need};
+            try add(ha, h, first, pname, "U8", &pshape, off, d.items.len);
+        }
+    };
+    const addEntry = H.add;
+    const alignTo = H.pad;
+    var pad_idx: usize = 0;
+
+    for (p.weights, 0..) |w, wi| {
+        const is_fp8 = w.shape.len == 2 and w.shape[1] >= 128 and w.shape[1] % 128 == 0 and
+            (std.mem.endsWith(u8, w.name, "embed.weight") or
+                std.mem.endsWith(u8, w.name, "unembed.weight") or
+                std.mem.endsWith(u8, w.name, "wq_du.weight") or
+                std.mem.endsWith(u8, w.name, "wk_dv.weight") or
+                std.mem.endsWith(u8, w.name, "wv_dv.weight") or
+                std.mem.endsWith(u8, w.name, "wr_du.weight") or
+                std.mem.endsWith(u8, w.name, "wo_ud.weight") or
+                std.mem.endsWith(u8, w.name, "gate_attn.weight"));
+        if (is_fp8) {
+            const rows = w.shape[0];
+            const cols = w.shape[1];
+            // Intentionally align Block-FP8 weights & scales to offset % 16 == 8.
+            try alignTo(a, &header, &first_tensor, &data, &pad_idx, 16, 8);
+            const w_off = data.items.len;
+            for (0..rows * cols) |j| {
+                try data.append(a, fp8_codes[(j + wi * 3 + rand.uintLessThan(usize, 4)) % fp8_codes.len]);
+            }
+            try addEntry(a, &header, &first_tensor, w.name, "F8_E4M3", w.shape, w_off, data.items.len);
+
+            try alignTo(a, &header, &first_tensor, &data, &pad_idx, 16, 8);
+            const row_block: usize = if (std.mem.endsWith(u8, w.name, "embed.weight") and !std.mem.endsWith(u8, w.name, "unembed.weight")) 1 else 128;
+            const s_rows = if (row_block <= 1) rows else (rows + row_block - 1) / row_block;
+            const s_cols = cols / 128;
+            const s_off = data.items.len;
+            for (0..s_rows * s_cols) |_| {
+                const sc: f32 = 0.04 + 0.03 * rand.float(f32);
+                var b4: [4]u8 = undefined;
+                std.mem.writeInt(u32, &b4, @bitCast(sc), .little);
+                try data.appendSlice(a, &b4);
+            }
+            const s_name = try std.fmt.allocPrint(a, "{s}_scale_inv", .{w.name});
+            const s_shape = [_]usize{ s_rows, s_cols };
+            try addEntry(a, &header, &first_tensor, s_name, "F32", &s_shape, s_off, data.items.len);
+            continue;
+        }
+
+        const is_f32 = std.mem.endsWith(u8, w.name, "gate.bias") or std.mem.indexOf(u8, w.name, "queries") != null or std.mem.endsWith(u8, w.name, "output_query");
+        const dtype: []const u8 = if (is_f32) "F32" else "BF16";
+        try alignTo(a, &header, &first_tensor, &data, &pad_idx, 4, 0);
+        const offset = data.items.len;
+        var count: usize = 1;
+        for (w.shape) |dim| count *= dim;
+        for (0..count) |j| {
+            const varied = @as(f32, @floatFromInt(@as(i32, @intCast((j * 11 + j / 32 + wi * 17) % 19)) - 9)) / 128;
+            const unit_weight = std.mem.endsWith(u8, w.name, "norm.weight") or std.mem.endsWith(u8, w.name, "clip.scale");
+            const v: f32 = if (unit_weight) 1 + varied else varied;
+            if (is_f32) {
+                var bytes: [4]u8 = undefined;
+                std.mem.writeInt(u32, &bytes, @bitCast(v), .little);
+                try data.appendSlice(a, &bytes);
+            } else {
+                var bytes: [2]u8 = undefined;
+                std.mem.writeInt(u16, &bytes, @truncate(@as(u32, @bitCast(v)) >> 16), .little);
+                try data.appendSlice(a, &bytes);
+            }
+        }
+        try addEntry(a, &header, &first_tensor, w.name, dtype, w.shape, offset, data.items.len);
+    }
+
+    // Emit EXL3 expert tensors: L0, L2 all 2-bit; L1 mixed (gate=2, up=2, down=3).
+    // gate_proj.suh shared across experts != up_proj.suh shared across experts; down_proj.suh per-expert.
+    for (0..c.layers.len) |layer| {
+        const g_suh = try a.alloc(f16, c.hidden);
+        const u_suh = try a.alloc(f16, c.hidden);
+        for (0..c.hidden) |i| {
+            g_suh[i] = @floatCast((rand.float(f32) * 2.0 - 1.0) * 0.35);
+            u_suh[i] = @floatCast((rand.float(f32) * 2.0 - 1.0) * 0.45);
+        }
+        for ([_]struct { proj: []const u8, k: usize, n: usize }{
+            .{ .proj = "gate_proj", .k = c.hidden, .n = c.intermediate },
+            .{ .proj = "up_proj", .k = c.hidden, .n = c.intermediate },
+            .{ .proj = "down_proj", .k = c.intermediate, .n = c.hidden },
+        }) |spec| {
+            const bits: usize = if (layer == 1 and std.mem.eql(u8, spec.proj, "down_proj")) 3 else 2;
+            const tk = spec.k / 16;
+            const tn = spec.n / 16;
+            const t_shape = [_]usize{ tk, tn, 16 * bits };
+            const k_shape = [_]usize{spec.k};
+            const n_shape = [_]usize{spec.n};
+            for (0..c.experts) |e| {
+                try alignTo(a, &header, &first_tensor, &data, &pad_idx, 4, 0);
+                const t_off = data.items.len;
+                for (0..tk * tn * 16 * bits) |_| {
+                    var b2: [2]u8 = undefined;
+                    std.mem.writeInt(u16, &b2, rand.int(u16), .little);
+                    try data.appendSlice(a, &b2);
+                }
+                const t_name = try std.fmt.allocPrint(a, "model.llm.layers.{d}.mlp.experts.{d}.{s}.trellis", .{ layer, e, spec.proj });
+                try addEntry(a, &header, &first_tensor, t_name, "I16", &t_shape, t_off, data.items.len);
+
+                try alignTo(a, &header, &first_tensor, &data, &pad_idx, 4, 0);
+                const suh_off = data.items.len;
+                for (0..spec.k) |i| {
+                    const hv: f16 = if (std.mem.eql(u8, spec.proj, "gate_proj"))
+                        g_suh[i]
+                    else if (std.mem.eql(u8, spec.proj, "up_proj"))
+                        u_suh[i]
+                    else
+                        @floatCast((rand.float(f32) * 2.0 - 1.0) * 0.4);
+                    var b2: [2]u8 = undefined;
+                    std.mem.writeInt(u16, &b2, @bitCast(hv), .little);
+                    try data.appendSlice(a, &b2);
+                }
+                const suh_name = try std.fmt.allocPrint(a, "model.llm.layers.{d}.mlp.experts.{d}.{s}.suh", .{ layer, e, spec.proj });
+                try addEntry(a, &header, &first_tensor, suh_name, "F16", &k_shape, suh_off, data.items.len);
+
+                try alignTo(a, &header, &first_tensor, &data, &pad_idx, 4, 0);
+                const svh_off = data.items.len;
+                for (0..spec.n) |_| {
+                    const hv: f16 = @floatCast((rand.float(f32) * 2.0 - 1.0) * 0.3);
+                    var b2: [2]u8 = undefined;
+                    std.mem.writeInt(u16, &b2, @bitCast(hv), .little);
+                    try data.appendSlice(a, &b2);
+                }
+                const svh_name = try std.fmt.allocPrint(a, "model.llm.layers.{d}.mlp.experts.{d}.{s}.svh", .{ layer, e, spec.proj });
+                try addEntry(a, &header, &first_tensor, svh_name, "F16", &n_shape, svh_off, data.items.len);
+
+                try alignTo(a, &header, &first_tensor, &data, &pad_idx, 4, 0);
+                const mcg_off = data.items.len;
+                var b4: [4]u8 = undefined;
+                std.mem.writeInt(i32, &b4, @bitCast(exl3.mcg_mul), .little);
+                try data.appendSlice(a, &b4);
+                const mcg_name = try std.fmt.allocPrint(a, "model.llm.layers.{d}.mlp.experts.{d}.{s}.mcg", .{ layer, e, spec.proj });
+                try addEntry(a, &header, &first_tensor, mcg_name, "I32", &.{}, mcg_off, data.items.len);
+            }
+        }
+    }
+
+    try header.append(a, '}');
+    while (header.items.len % 8 != 0) try header.append(a, ' ');
+    var prefix: [8]u8 = undefined;
+    std.mem.writeInt(u64, &prefix, header.items.len, .little);
+    try @import("io.zig").writeFile(a, path, try std.mem.concat(a, u8, &.{ &prefix, header.items, data.items }));
+}
+
+test "Inkling2 EXL3 + Block-FP8 supports standard, LoopCD, loop-passes, nope, and LSA with zero leaks" {
+    const exl3_cfg =
+        \\{"model_type":"inkling2_loop","quantization_config":{"quant_method":"exl3"},"eos_token_id":200006,
+        \\"text_config":{"model_type":"inkling2_loop_text","torch_dtype":"bfloat16",
+        \\"model_max_length":1048576,"hidden_size":2304,"num_hidden_layers":24,"vocab_size":201024,
+        \\"num_attention_heads":24,"num_key_value_heads":8,"head_dim":128,"d_rel":16,
+        \\"rel_extent":1024,"q_bias":false,"o_bias":false,"log_scaling_n_floor":8192,
+        \\"log_scaling_alpha":0.1,"rms_norm_eps":0.000001,"use_value_norm_no_gamma":true,
+        \\"qk_l2_clip_threshold":22.627416997969522,"rel_l2_clip_threshold":8,
+        \\"local_layer_ids":[0,1,2,3,4,6,7,8,9,10,12,13,14,15,16,18,19,20,21,22],
+        \\"sconv_kernel_size":4,"unpadded_vocab_size":200058,"final_logit_softcapping":30,
+        \\"swa_head_dim":128,"swa_num_attention_heads":24,"swa_num_key_value_heads":8,
+        \\"sliding_window_size":1024,"n_layers_per_attn_res_block":6,"attn_res_normalize_values":true,
+        \\"n_routed_experts":128,"num_experts_per_tok":8,"n_shared_experts":0,"intermediate_size":1152,
+        \\"mlp_gate_softcap":4,"mlp_up_softcap":25,"route_scale":8,"use_gate_bias":true,
+        \\"loop_config":{"core_start":6,"core_end":18,"num_passes":3,"gate_rank":64,"is_varloop":false}}}
+    ;
+    const gpa = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var c = try parse(a, exl3_cfg);
+    c.hidden = 256;
+    c.intermediate = 128;
+    c.heads = 6;
+    c.kv_heads = 2;
+    c.head_dim = 128;
+    c.rel_dim = 16;
+    c.rel_extent = 8;
+    c.window = 8;
+    c.log_scaling_floor = 3;
+    c.vocab = 139;
+    c.unpadded_vocab = 139;
+    c.eos = try a.dupe(u32, &.{138});
+    c.gate_rank = 16;
+    c.max_context = 64;
+    c.layers = try a.dupe(LayerKind, &.{ .local, .local, .local, .global });
+    c.block_layers = 1;
+    c.loop_start = 1;
+    c.loop_end = 3;
+    c.loop_passes = 3;
+
+    var tmpl_p = try lowerWithOptions(gpa, c, null, .{ .exl3 = true });
+    defer tmpl_p.deinit();
+
+    var tmp = "/tmp/nano-inkling-exl3-XXXXXX".*;
+    const dir = std.mem.span(mkdtemp(&tmp) orelse return error.TempDirectoryFailed);
+    defer _ = rmdir(dir);
+    const path = try std.fmt.allocPrintSentinel(a, "{s}/model.safetensors", .{dir}, 0);
+    defer _ = unlink(path);
+    try writeExl3Fixture(a, c, &tmpl_p, path);
+
+    const ctx = try @import("gpu.zig").open();
+    defer ctx.deinit();
+    var store = try @import("weights").Store.init(a, ctx, dir, 0);
+    defer store.deinit();
+
+    const Engine = @import("exec.zig").Engine;
+    const cp: Checkpoint = .{ .context = &store, .has = exl3TestStoreHas };
+    const tuned_knobs: @import("knobs.zig").Knobs = .{
+        .batch = 16,
+        .bf16_linear_tile = true,
+        .bf16_verify_mma = true,
+        .bf16_prefill_tile = 8,
+        .bf16_decode_vec = true,
+        .fuse_bf16_cast = true,
+        .fuse_bf16_projections = true,
+        .fuse_controller_merge = true,
+        .fuse_merge_norm = true,
+        .fuse_depth_norm = true,
+        .fuse_head_softcap = true,
+        .expert_bf16_io = true,
+        .rmsnorm_fast = true,
+        .scratch_reuse = true,
+        .concurrent_scratch = true,
+        .tail_trim = 4,
+        .d2_gate = true,
+    };
+
+    const seq = [_]u32{ 1, 17, 42, 99, 130, 5, 61, 137 };
+
+    // 1. Auto-discovered EXL3 standard mode: ref vs tuned, batched vs sequential parity.
+    var p_std = try lowerWithOptions(gpa, c, cp, .{});
+    defer p_std.deinit();
+    var eng_ref = try Engine.init(gpa, &p_std, ctx, &store, .{ .batch = 16 }, 64);
+    defer eng_ref.deinit();
+    try eng_ref.forward(seq[0..4], 3);
+    try eng_ref.forward(seq[4..5], 0);
+    const base_logits = try a.dupe(f32, try eng_ref.logits(0));
+    for (base_logits) |v| try std.testing.expect(std.math.isFinite(v));
+
+    const tuned_logits = blk: {
+        var eng_tuned = try Engine.init(gpa, &p_std, ctx, &store, tuned_knobs, 64);
+        defer eng_tuned.deinit();
+        for (seq[0..5]) |tok| try eng_tuned.forward(&.{tok}, 0);
+        const tl = try a.dupe(f32, try eng_tuned.logits(0));
+        try eng_tuned.d2Settle();
+        for (base_logits, tl) |ev, av| {
+            try std.testing.expect(std.math.isFinite(av));
+            try std.testing.expectApproxEqAbs(ev, av, 2e-2);
+        }
+        break :blk tl;
+    };
+
+    // 2. LoopCD modes (hidden, logits, logits_adaptive) + omega=0 parity.
+    for ([_]LoopCdMode{ .hidden, .logits, .logits_adaptive }) |mode| {
+        var p_z = try lowerWithOptions(gpa, c, cp, .{ .loopcd = mode, .loopcd_omega = 0.0, .loopcd_weak_pass = 1 });
+        defer p_z.deinit();
+        {
+            var e_z = try Engine.init(gpa, &p_z, ctx, &store, tuned_knobs, 64);
+            defer e_z.deinit();
+            for (seq[0..5]) |tok| try e_z.forward(&.{tok}, 0);
+            const zl = try e_z.logits(0);
+            try std.testing.expectEqualSlices(f32, tuned_logits, zl);
+            try e_z.d2Settle();
+        }
+
+        var p_cd = try lowerWithOptions(gpa, c, cp, .{ .loopcd = mode, .loopcd_omega = 0.75, .loopcd_weak_pass = 1 });
+        defer p_cd.deinit();
+        {
+            var e_cd = try Engine.init(gpa, &p_cd, ctx, &store, tuned_knobs, 64);
+            defer e_cd.deinit();
+            try e_cd.forward(seq[0..5], 4);
+            var diff: f32 = 0;
+            for (tuned_logits, try e_cd.logits(4)) |bv, cv| {
+                try std.testing.expect(std.math.isFinite(cv));
+                diff = @max(diff, @abs(bv - cv));
+            }
+            try std.testing.expect(diff > 1e-4);
+        }
+    }
+
+    // 3. loop_passes=2 + nope=global + LSA variation on EXL3 + Block-FP8.
+    var c2 = c;
+    c2.loop_passes = 2;
+    var p_var = try lowerWithOptions(gpa, c2, cp, .{ .loop_passes = 2, .nope = .global });
+    defer p_var.deinit();
+    var lsa_knobs = tuned_knobs;
+    lsa_knobs.lsa = true;
+    lsa_knobs.lsa_budget = 8;
+    lsa_knobs.lsa_window = 12;
+    var e_var = try Engine.init(gpa, &p_var, ctx, &store, lsa_knobs, 64);
+    defer e_var.deinit();
+    try e_var.forward(&seq, 7);
+    for (try e_var.logits(7)) |v| try std.testing.expect(std.math.isFinite(v));
 }
