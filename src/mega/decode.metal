@@ -140,7 +140,8 @@ inline void mk_dec_attn_prep_impl(device const uchar *wq, device const uchar *wk
             for (uint j = 0; j < 4u; ++j) {
                 float theta = float(p.pos + row) * tables[p.n + j0 + j];
                 float c, s;
-                if (p.flags & MK_FAST_TRIG) { c = metal::fast::cos(theta); s = metal::fast::sin(theta); }
+                if (PACK_BF16) { s = metal::fast::sincos(theta, c); }
+                else if (p.flags & MK_FAST_TRIG) { c = metal::fast::cos(theta); s = metal::fast::sin(theta); }
                 else { c = metal::precise::cos(theta); s = metal::precise::sin(theta); }
                 float a = hi ? partner[j] : v[j];
                 float b = hi ? v[j] : partner[j];

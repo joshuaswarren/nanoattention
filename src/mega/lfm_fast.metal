@@ -1,22 +1,80 @@
 // Tier 2 LFM speed kernels: opt-in behind decode_q4_fast, decode_attention=4,
 // lfm_kv_bf16, and mlx_bf16_qmm.
 //
-// 1. Low-VGPR (R=2 rows/TG, no simd_shuffle) Split-K Q4 decode GEMVs:
-//    - mk_lfm_q4_splitk_2048       (128 threads = 4 SIMDs x 2 rows, seg = lid, 0 loop)
-//    - mk_lfm_q4_splitk_7680       (96 threads  = 3 SIMDs x 2 rows, 5 iters = 480 segs)
-//    - mk_lfm_multi_q4_splitk_2048 (128 threads = 4 SIMDs x 2 rows, multi-matrix MKX)
-//    - mk_lfm_glu_q4_splitk_2048   (128 threads = 4 SIMDs x 2 rows, gate+up+act+mul)
+// 1. Low-VGPR (R=2 rows/TG, no simd_shuffle) Split-K Q4 decode GEMVs & fused conv:
+//    - mk_lfm_conv_inproj_2048      (128 threads = 4 SIMDs x 2 rows, fused 6144x2048 conv.in_proj + gated conv)
+//    - mk_lfm_q4_splitk_2048        (128 threads = 4 SIMDs x 2 rows, seg = lid, 0 loop)
+//    - mk_lfm_q4_splitk_7680        (256 threads = 8 SIMDs x 2 rows, 2 iters = 480 segs)
+//    - mk_lfm_multi_q4_splitk_2048  (128 threads = 4 SIMDs x 2 rows, multi-matrix MKX)
+//    - mk_lfm_glu_q4_splitk_2048    (128 threads = 4 SIMDs x 2 rows, gate+up+act+mul)
 // 2. BF16 KV store helper + GQA-shared (G=4) Flash-Decode attention:
 //    - mk_lfm_store_kv_bf16
-//    - mk_dec_flash_single_{f32,f32_linear,bf16,bf16_linear} (256 threads/TG, 8 SIMDs, 0 merge)
-//    - mk_dec_flash_part_{f32,f32_linear,bf16,bf16_linear}   (128 threads/TG, 4 SIMDs)
+//    - mk_dec_flash_single_{f32,f32_linear,bf16,bf16_linear} (512 threads/TG, 16 SIMDs, 2x unrolled, 0 merge)
+//    - mk_dec_flash_part_{f32,f32_linear,bf16,bf16_linear}   (128 threads/TG, 4 SIMDs, 2x unrolled)
 //    - mk_dec_flash_merge (128 threads/TG = 4 SIMDs/TG, up to P=64 partitions)
 // 3. Double-buffered register-A BF16 MMA (simdgroup_bfloat8x8) Q4 prefill (group=64, BF16 s/b):
 //    - mk_lfm_qmm_bf16_g64   (BM=64, BN=32, BK=64, 128 threads, 1 barrier/64K)
 //    - mk_lfm_multi_bf16_g64 (BM=64, BN=32, BK=64, 128 threads, 1 barrier/64K)
 //    - mk_lfm_glu_bf16_g64   (BM=64, BN=16, BK=64, 64 threads,  1 barrier/64K)
 
-// ---- 1. Low-VGPR Split-K Q4 decode GEMVs ---------------------------------------
+// ---- 1. Low-VGPR Split-K Q4 decode GEMVs & fused conv --------------------
+
+kernel void mk_lfm_conv_inproj_2048(device const uchar *wb [[buffer(0)]], device const uchar *sb [[buffer(1)]],
+                                    device const uchar *bb [[buffer(2)]], device const uchar *cw [[buffer(3)]],
+                                    device float *ring [[buffer(4)]], device float *arena [[buffer(5)]],
+                                    constant MKX &x [[buffer(8)]], uint tgid [[threadgroup_position_in_grid]],
+                                    uint lid [[thread_position_in_threadgroup]],
+                                    uint simd [[simdgroup_index_in_threadgroup]],
+                                    uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup float part[3][2][4];
+    uint first = tgid * 2u;
+    if (first >= 2048u) return;
+    ulong xoff = ulong(x.p.x);
+    bool even_s = (x.p.s & 1ul) == 0ul, even_b = (x.p.b & 1ul) == 0ul;
+    uint seg = lid;
+    float xv[16];
+    device const float *xp = (device const float *)arena + xoff + ulong(seg) * 16ul;
+    float xsum = ((xoff & 3u) == 0u) ? mk_q4_load_aligned(xp, xv) : mk_q4_load(xp, xv);
+    for (uint r = 0u; r < 2u; ++r) {
+        uint c = first + r;
+        for (uint k = 0u; k < 3u; ++k) {
+            uint row = c + k * 2048u;
+            ushort4 hw = mk_q4_hwords(wb, x.p.w, ulong(row) * 1024ul + ulong(seg) * 8ul);
+            ulong group = ulong(row) * 32ul + (seg >> 2);
+            float scale = mk_bf16_load(sb, x.p.s, even_s, group);
+            float bias = mk_bf16_load(bb, x.p.b, even_b, group);
+            float psum = simd_sum(scale * mk_q4_dot4(xv, hw) + xsum * bias);
+            if (lane == 0u) part[k][r][simd] = psum;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (simd == 0u && lane < 2u) {
+        uint c = first + lane;
+        float b_val = (part[0][lane][0] + part[0][lane][1]) + (part[0][lane][2] + part[0][lane][3]);
+        float c_val = (part[1][lane][0] + part[1][lane][1]) + (part[1][lane][2] + part[1][lane][3]);
+        float x_val = (part[2][lane][0] + part[2][lane][1]) + (part[2][lane][2] + part[2][lane][3]);
+        float u = b_val * x_val;
+        uint pos = x.p.pos, cap = x.p.capacity, taps = x.p.taps;
+        ring[ulong(pos % cap) * 2048ul + c] = u;
+        uint skip = (pos + 1u >= taps) ? 0u : (taps - 1u - pos);
+        uint slot = (skip == 0u) ? ((pos + 1u - taps) % cap) : 0u;
+        ulong wbase = ulong(c) * ulong(taps);
+        bool bf16_w = (x.mat[0].sdtype == 2u);
+        bool even_w = (x.mat[0].w & 1ul) == 0ul;
+        float acc = 0.0f;
+        for (uint k = 0u; k < taps; ++k) {
+            float uv = 0.0f;
+            if (k >= skip) {
+                uv = (k + 1u == taps) ? u : ring[ulong(slot) * 2048ul + c];
+                slot = (slot + 1u == cap) ? 0u : (slot + 1u);
+            }
+            float wk = bf16_w ? mk_bf16_load(cw, x.mat[0].w, even_w, wbase + k)
+                              : mk_load(cw, x.mat[0].w, x.mat[0].sdtype, wbase + k);
+            acc += wk * uv;
+        }
+        arena[ulong(x.p.y) + c] = c_val * acc;
+    }
+}
 
 kernel void mk_lfm_q4_splitk_2048(device const uchar *wb [[buffer(0)]], device const uchar *sb [[buffer(1)]],
                                   device const uchar *bb [[buffer(2)]], device float *arena [[buffer(3)]],
@@ -31,7 +89,7 @@ kernel void mk_lfm_q4_splitk_2048(device const uchar *wb [[buffer(0)]], device c
     bool even_s = (p.s & 1ul) == 0ul, even_b = (p.b & 1ul) == 0ul;
     uint seg = lid;
     float xv[16];
-    device const float *xp = arena + xoff + ulong(seg) * 16ul;
+    device const float *xp = (device const float *)arena + xoff + ulong(seg) * 16ul;
     float xsum = ((xoff & 3u) == 0u) ? mk_q4_load_aligned(xp, xv) : mk_q4_load(xp, xv);
     for (uint r = 0u; r < 2u; ++r) {
         uint row = first + r;
@@ -65,7 +123,7 @@ kernel void mk_lfm_q4_splitk_7680(device const uchar *wb [[buffer(0)]], device c
     float acc[2] = { 0, 0 };
     auto accum_seg = [&](uint seg) {
         float xv[16];
-        device const float *xp = arena + xoff + ulong(seg) * 16ul;
+        device const float *xp = (device const float *)arena + xoff + ulong(seg) * 16ul;
         float xsum = aligned_x ? mk_q4_load_aligned(xp, xv) : mk_q4_load(xp, xv);
         for (uint r = 0u; r < 2u; ++r) {
             uint row = first + r;
@@ -112,7 +170,7 @@ kernel void mk_lfm_multi_q4_splitk_2048(device const uchar *wb [[buffer(0)]], de
     bool even_s = (mat.s & 1ul) == 0ul, even_b = (mat.b & 1ul) == 0ul;
     uint seg = lid;
     float xv[16];
-    device const float *xp = arena + xoff + ulong(seg) * 16ul;
+    device const float *xp = (device const float *)arena + xoff + ulong(seg) * 16ul;
     float xsum = ((xoff & 3u) == 0u) ? mk_q4_load_aligned(xp, xv) : mk_q4_load(xp, xv);
     for (uint r = 0u; r < 2u; ++r) {
         uint row = first + r;
@@ -147,7 +205,7 @@ kernel void mk_lfm_glu_q4_splitk_2048(device const uchar *wb [[buffer(0)]], devi
     bool even_s1 = (m1.s & 1ul) == 0ul, even_b1 = (m1.b & 1ul) == 0ul;
     uint seg = lid;
     float xv[16];
-    device const float *xp = arena + xoff + ulong(seg) * 16ul;
+    device const float *xp = (device const float *)arena + xoff + ulong(seg) * 16ul;
     float xsum = ((xoff & 3u) == 0u) ? mk_q4_load_aligned(xp, xv) : mk_q4_load(xp, xv);
     for (uint r = 0u; r < 2u; ++r) {
         uint row = first + r;
@@ -192,7 +250,7 @@ kernel void mk_lfm_store_kv_bf16(device const float *arena [[buffer(0)]], device
     dst16[idx] = bfloat(v);
 }
 
-// Single-pass 8-SIMD 1-TG-per-Q-head Flash-Decode (span <= 512: sliding window or short context, 0 merge launch).
+// Single-pass 16-SIMD (512-thread) 1-TG-per-Q-head 2-way unrolled Flash-Decode (span <= 512, 0 merge launch).
 template <typename KV_T, typename KV4_T, bool LINEAR>
 inline void mk_dec_flash_single_impl(device float *arena, device const KV_T *K, device const KV_T *V,
                                      constant MK &p, uint h, uint simd, uint lane,
@@ -211,7 +269,6 @@ inline void mk_dec_flash_single_impl(device float *arena, device const KV_T *K, 
     float m = -FLT_MAX, l = 0.0f;
     uint slot_stride = p.kv_heads * 128u;
     uint d_off = kvh * 128u + lane * 4u;
-    uint t_init = start + simd;
     auto step_tok = [&](ulong base) {
         float4 k4 = float4(*(device const KV4_T *)(K + base));
         float4 v4 = float4(*(device const KV4_T *)(V + base));
@@ -223,17 +280,42 @@ inline void mk_dec_flash_single_impl(device float *arena, device const KV_T *K, 
         l = l * f + es;
         o = o * f + es * v4;
     };
+    auto step_pair = [&](ulong b0, ulong b1) {
+        float4 k0 = float4(*(device const KV4_T *)(K + b0));
+        float4 k1 = float4(*(device const KV4_T *)(K + b1));
+        float d0 = simd_sum(dot(q, k0));
+        float d1 = simd_sum(dot(q, k1));
+        float4 v0 = float4(*(device const KV4_T *)(V + b0));
+        float4 v1 = float4(*(device const KV4_T *)(V + b1));
+        float nm = max(m, max(d0, d1));
+        float f = (l == 0.0f) ? 0.0f : metal::fast::exp2(m - nm);
+        float e0 = metal::fast::exp2(d0 - nm);
+        float e1 = metal::fast::exp2(d1 - nm);
+        m = nm;
+        l = l * f + e0 + e1;
+        o = o * f + e0 * v0 + e1 * v1;
+    };
+    uint t = start + simd;
     if (LINEAR) {
-        for (uint t = t_init; t <= position; t += 8u) step_tok(ulong(t) * slot_stride + d_off);
-    } else if (p.capacity >= 8u) {
-        uint slot = t_init <= position ? (t_init % p.capacity) : 0u;
-        for (uint t = t_init; t <= position; t += 8u) {
-            step_tok(ulong(slot) * slot_stride + d_off);
-            slot += 8u;
+        for (; t + 16u <= position; t += 32u) {
+            ulong b0 = ulong(t) * slot_stride + d_off;
+            step_pair(b0, b0 + 16ul * slot_stride);
+        }
+        if (t <= position) step_tok(ulong(t) * slot_stride + d_off);
+    } else if (p.capacity >= 32u) {
+        uint slot = t <= position ? (t % p.capacity) : 0u;
+        for (; t + 16u <= position; t += 32u) {
+            uint slot1 = slot + 16u;
+            if (slot1 >= p.capacity) slot1 -= p.capacity;
+            step_pair(ulong(slot) * slot_stride + d_off, ulong(slot1) * slot_stride + d_off);
+            slot += 32u;
             if (slot >= p.capacity) slot -= p.capacity;
         }
+        if (t <= position) step_tok(ulong(slot) * slot_stride + d_off);
     } else {
-        for (uint t = t_init; t <= position; t += 8u) step_tok(ulong(t % p.capacity) * slot_stride + d_off);
+        for (; t + 16u <= position; t += 32u)
+            step_pair(ulong(t % p.capacity) * slot_stride + d_off, ulong((t + 16u) % p.capacity) * slot_stride + d_off);
+        if (t <= position) step_tok(ulong(t % p.capacity) * slot_stride + d_off);
     }
     if (lane == 0u) {
         sm[simd] = m;
@@ -242,11 +324,10 @@ inline void mk_dec_flash_single_impl(device float *arena, device const KV_T *K, 
     so[simd][lane] = o;
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (simd != 0u) return;
-    float M = max(max(max(sm[0], sm[1]), max(sm[2], sm[3])),
-                  max(max(sm[4], sm[5]), max(sm[6], sm[7])));
+    float M = simd_max(lane < 16u ? sm[lane] : -FLT_MAX);
     float4 acc(0.0f);
     float L = 0.0f;
-    for (uint s = 0u; s < 8u; ++s) {
+    for (uint s = 0u; s < 16u; ++s) {
         float ls = sl[s];
         if (ls > 0.0f) {
             float f = metal::fast::exp2(sm[s] - M);
@@ -269,12 +350,13 @@ inline void mk_dec_flash_single_impl(device float *arena, device const KV_T *K, 
 }
 
 #define MK_DEC_FLASH_SINGLE_KERNEL(NAME, KV_T, KV4_T, LINEAR) \
-kernel void NAME(device float *arena [[buffer(0)]], device const KV_T *K [[buffer(1)]], \
-                 device const KV_T *V [[buffer(2)]], constant MK &p [[buffer(8)]], \
-                 uint tgid [[threadgroup_position_in_grid]], uint simd [[simdgroup_index_in_threadgroup]], \
-                 uint lane [[thread_index_in_simdgroup]]) { \
-    threadgroup float sm[8], sl[8]; \
-    threadgroup float4 so[8][32]; \
+[[kernel, max_total_threads_per_threadgroup(512)]] \
+void NAME(device float *arena [[buffer(0)]], device const KV_T *K [[buffer(1)]], \
+          device const KV_T *V [[buffer(2)]], constant MK &p [[buffer(8)]], \
+          uint tgid [[threadgroup_position_in_grid]], uint simd [[simdgroup_index_in_threadgroup]], \
+          uint lane [[thread_index_in_simdgroup]]) { \
+    threadgroup float sm[16], sl[16]; \
+    threadgroup float4 so[16][32]; \
     mk_dec_flash_single_impl<KV_T, KV4_T, LINEAR>(arena, K, V, p, tgid, simd, lane, sm, sl, so); \
 }
 MK_DEC_FLASH_SINGLE_KERNEL(mk_dec_flash_single_f32, float, float4, false)
@@ -282,7 +364,7 @@ MK_DEC_FLASH_SINGLE_KERNEL(mk_dec_flash_single_f32_linear, float, float4, true)
 MK_DEC_FLASH_SINGLE_KERNEL(mk_dec_flash_single_bf16, bfloat, bfloat4, false)
 MK_DEC_FLASH_SINGLE_KERNEL(mk_dec_flash_single_bf16_linear, bfloat, bfloat4, true)
 
-// Partitioned 4-SIMD GQA-shared Flash-Decode (span > 512, P partitions/KV head -> mk_dec_flash_merge).
+// Partitioned 4-SIMD 2-way unrolled GQA-shared Flash-Decode (span > 512, P partitions/KV head -> mk_dec_flash_merge).
 template <typename KV_T, typename KV4_T, bool LINEAR>
 inline void mk_dec_flash_part_impl(device float *arena, device const KV_T *K, device const KV_T *V,
                                    device float *parts, constant MK &p,
@@ -313,15 +395,13 @@ inline void mk_dec_flash_part_impl(device float *arena, device const KV_T *K, de
 
     uint slot_stride = p.kv_heads * 128u;
     uint d_off = kvh * 128u + lane * 4u;
-    uint t_init = t_lo + simd;
     auto step_tok = [&](ulong base) {
         float4 k4 = float4(*(device const KV4_T *)(K + base));
         float4 v4 = float4(*(device const KV4_T *)(V + base));
-        float d0 = simd_sum(dot(q[0], k4));
-        float d1 = simd_sum(dot(q[1], k4));
-        float d2 = simd_sum(dot(q[2], k4));
-        float d3 = simd_sum(dot(q[3], k4));
-        const float ds[4] = { d0, d1, d2, d3 };
+        float ds[4] = {
+            simd_sum(dot(q[0], k4)), simd_sum(dot(q[1], k4)),
+            simd_sum(dot(q[2], k4)), simd_sum(dot(q[3], k4))
+        };
         for (uint g = 0u; g < 4u; ++g) {
             float dot_g = ds[g];
             float nm = max(m[g], dot_g);
@@ -332,17 +412,50 @@ inline void mk_dec_flash_part_impl(device float *arena, device const KV_T *K, de
             o[g] = o[g] * f + es * v4;
         }
     };
+    auto step_pair = [&](ulong b0, ulong b1) {
+        float4 k0 = float4(*(device const KV4_T *)(K + b0));
+        float4 k1 = float4(*(device const KV4_T *)(K + b1));
+        float d0[4] = {
+            simd_sum(dot(q[0], k0)), simd_sum(dot(q[1], k0)),
+            simd_sum(dot(q[2], k0)), simd_sum(dot(q[3], k0))
+        };
+        float d1[4] = {
+            simd_sum(dot(q[0], k1)), simd_sum(dot(q[1], k1)),
+            simd_sum(dot(q[2], k1)), simd_sum(dot(q[3], k1))
+        };
+        float4 v0 = float4(*(device const KV4_T *)(V + b0));
+        float4 v1 = float4(*(device const KV4_T *)(V + b1));
+        for (uint g = 0u; g < 4u; ++g) {
+            float nm = max(m[g], max(d0[g], d1[g]));
+            float f = (l[g] == 0.0f) ? 0.0f : metal::fast::exp2(m[g] - nm);
+            float e0 = metal::fast::exp2(d0[g] - nm);
+            float e1 = metal::fast::exp2(d1[g] - nm);
+            m[g] = nm;
+            l[g] = l[g] * f + e0 + e1;
+            o[g] = o[g] * f + e0 * v0 + e1 * v1;
+        }
+    };
+    uint t = t_lo + simd;
     if (LINEAR) {
-        for (uint t = t_init; t < t_hi; t += 4u) step_tok(ulong(t) * slot_stride + d_off);
-    } else if (p.capacity >= 4u) {
-        uint slot = t_init < t_hi ? (t_init % p.capacity) : 0u;
-        for (uint t = t_init; t < t_hi; t += 4u) {
-            step_tok(ulong(slot) * slot_stride + d_off);
-            slot += 4u;
+        for (; t + 4u < t_hi; t += 8u) {
+            ulong b0 = ulong(t) * slot_stride + d_off;
+            step_pair(b0, b0 + 4ul * slot_stride);
+        }
+        if (t < t_hi) step_tok(ulong(t) * slot_stride + d_off);
+    } else if (p.capacity >= 8u) {
+        uint slot = t < t_hi ? (t % p.capacity) : 0u;
+        for (; t + 4u < t_hi; t += 8u) {
+            uint slot1 = slot + 4u;
+            if (slot1 >= p.capacity) slot1 -= p.capacity;
+            step_pair(ulong(slot) * slot_stride + d_off, ulong(slot1) * slot_stride + d_off);
+            slot += 8u;
             if (slot >= p.capacity) slot -= p.capacity;
         }
+        if (t < t_hi) step_tok(ulong(slot) * slot_stride + d_off);
     } else {
-        for (uint t = t_init; t < t_hi; t += 4u) step_tok(ulong(t % p.capacity) * slot_stride + d_off);
+        for (; t + 4u < t_hi; t += 8u)
+            step_pair(ulong(t % p.capacity) * slot_stride + d_off, ulong((t + 4u) % p.capacity) * slot_stride + d_off);
+        if (t < t_hi) step_tok(ulong(t % p.capacity) * slot_stride + d_off);
     }
 
     for (uint g = 0u; g < 4u; ++g) {

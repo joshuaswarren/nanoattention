@@ -240,6 +240,7 @@ pub const Engine = struct {
     d2_ahead_dispatches: u64 = 0,
     /// Gated forwards recomputed synchronously because the gate gave up first.
     d2_redos: u64 = 0,
+    d2_run_redos: u64 = 0,
     d2_gate_disabled: bool = false,
     d2_ungated_s: f64 = 0,
     d2_slow_streak: u32 = 0,
@@ -1202,6 +1203,8 @@ pub const Engine = struct {
             if (mb) |buf| @memset(buf.floats(), 0);
         };
         self.d2_last = null;
+        self.d2_gate_disabled = false;
+        self.d2_run_redos = 0;
         self.d2_slow_streak = 0;
         self.d2_ungated_s = 0;
         self.position = 0;
@@ -1286,6 +1289,8 @@ pub const Engine = struct {
         self.position = position;
         self.failed = false;
         self.d2_last = null;
+        self.d2_gate_disabled = false;
+        self.d2_run_redos = 0;
         self.d2_slow_streak = 0;
         self.d2_ungated_s = 0;
         self.out_first = 0;
@@ -1405,7 +1410,9 @@ pub const Engine = struct {
         errdefer if ((flushed_early > 0 or !wait_finish) and gpu.pending(self.ctx) != 0) gpu.drain(self.ctx, 0) catch {};
         var skipped_barrier = false;
         var embed_override_done = false;
-        for (active_steps, 0..) |step, step_i| {
+        var step_i: usize = 0;
+        while (step_i < active_steps.len) : (step_i += 1) {
+            const step = active_steps[step_i];
             const first = step.first();
             const head = first >= (if (trace != null) self.program.head_start else self.head_start);
             const step_out_first = if (self.capture != null and first <= capture_head_end) trim_first else out_first;
@@ -1421,6 +1428,27 @@ pub const Engine = struct {
                     continue;
                 }
             };
+            if (single_row_fast and self.knobs.decode_q4_fast and step_i + 1 < active_steps.len) {
+                if (try tryFuseLfmDecodePair(self, step, active_steps[step_i + 1])) {
+                    self.prep_key = null;
+                    self.x2_key = null;
+                    self.argmax_fused_groups = 0;
+                    new_chunk = false;
+                    skipped_barrier = false;
+                    self.force_barrier = false;
+                    step_i += 1;
+                    if (early_on) {
+                        const disp = self.ctx.stats().dispatches - before.dispatches;
+                        const threshold: u64 = if (flushed_early == 0) early_at else if (flushed_early == 1 and early2_at > 0) early2_at else 0;
+                        if (threshold > 0 and disp >= threshold) {
+                            try gpu.flushAsync(self.ctx);
+                            flushed_early += 1;
+                            new_chunk = true;
+                        }
+                    }
+                    continue;
+                }
+            }
             // prefill objective (prefill search): only consecutive linears keep the prepared input.
             switch (step) {
                 .op => |i| if (self.program.ops[i] != .linear) {
@@ -4866,7 +4894,7 @@ fn encodeDecodeAttention(self: *Engine, a: @FieldType(ir.Op, "attention"), gate:
                 (if (linear_flash) "mk_dec_flash_single_bf16_linear" else "mk_dec_flash_single_bf16")
             else
                 (if (linear_flash) "mk_dec_flash_single_f32_linear" else "mk_dec_flash_single_f32");
-            try gpu.dispatch(self.ctx, single_name, &.{ self.arena, k_buf, v_buf }, &p, @as(usize, a.heads) * 256, 256);
+            try gpu.dispatch(self.ctx, single_name, &.{ self.arena, k_buf, v_buf }, &p, @as(usize, a.heads) * 512, 512);
             return true;
         }
         var p_cnt: u32 = if (span <= 1024)
@@ -5067,6 +5095,7 @@ fn d2GatedForward(self: *Engine, token: u32) !void {
             @atomicStore(u32, &gw[1], 0, .release);
             try self.d2Settle();
             self.d2_redos += 1;
+            self.d2_run_redos += 1;
             watch.* = sentinel;
             const tok = self.words(self.program.tokens);
             self.arena.structs(u32)[tok.off] = token;
@@ -5089,10 +5118,10 @@ fn d2GatedForward(self: *Engine, token: u32) !void {
             } else {
                 self.d2_slow_streak = 0;
             }
-            if (shouldDisableD2Gate(self.knobs.d2_gate_spins, self.d2_redos, self.d2_slow_streak)) {
+            if (shouldDisableD2Gate(self.knobs.d2_gate_spins, self.d2_run_redos, self.d2_slow_streak)) {
                 try self.d2Settle();
                 self.d2_gate_disabled = true;
-                std.debug.print("nano: d2_gate auto-disabled (redos={d}, spins={d}/{d}); falling back to ungated decode\n", .{ self.d2_redos, spins, self.knobs.d2_gate_spins });
+                std.debug.print("nano: d2_gate auto-disabled (redos={d}, spins={d}/{d}); falling back to ungated decode\n", .{ self.d2_run_redos, spins, self.knobs.d2_gate_spins });
             }
         }
     }
@@ -5121,6 +5150,62 @@ fn d2GateSafe(p: *const ir.Program, batch: u32, context: u32) bool {
     return true;
 }
 
+fn tryFuseLfmDecodePair(self: *Engine, step: plan.Step, next_step: plan.Step) !bool {
+    std.debug.assert(self.tap == null and self.capture == null);
+    const ops = self.program.ops;
+    if (step == .op and next_step == .conv) {
+        const op_i = step.op;
+        if (ops[op_i] != .linear) return false;
+        const l = ops[op_i].linear;
+        const ci = next_step.conv;
+        const m0 = ops[ci].binary;
+        const st = ops[ci + 1].store;
+        const cv = ops[ci + 2].conv;
+        const m1 = ops[ci + 3].binary;
+        const w_lin = self.bound[l.w];
+        if (!q4Fast(w_lin, l.x.width)) return false;
+        const q = w_lin.quant orelse return false;
+        if (l.x.width != 2048 or l.out.width != 6144 or q.group_size != 64 or q.scale_dtype != 2 or q.bias_dtype != 2) return false;
+        const lin_x = self.words(l.x);
+        const lin_out = self.words(l.out);
+        if (lin_x.off % 4 != 0 or cv.taps < 2 or cv.out.width != 2048 or st.dst != cv.src) return false;
+        if (m0.kind != .mul or m1.kind != .mul or m0.a_act != .identity or m0.b_act != .identity or m1.a_act != .identity or m1.b_act != .identity) return false;
+        const m0a = self.words(m0.a);
+        const m0b = self.words(m0.b);
+        const is_bx = (m0a.off == lin_out.off and m0.a.width == 2048 and m0b.off == lin_out.off + 4096 and m0.b.width == 2048) or
+            (m0b.off == lin_out.off and m0.b.width == 2048 and m0a.off == lin_out.off + 4096 and m0.a.width == 2048);
+        if (!is_bx) return false;
+        const conv_left = m1.a.state == cv.out.state and m1.a.col == cv.out.col;
+        const other = if (conv_left) m1.b else m1.a;
+        if (self.words(other).off != lin_out.off + 2048 or other.width != 2048) return false;
+        if (!plan.deadAfter(self.program, l.out, ci + 3)) return false;
+        const o = self.words(m1.out);
+        const w_conv = self.bound[cv.weight];
+        const qb = Engine.quantBuffers(w_lin);
+        var px: gpu.ParamsX = .{
+            .p = .{
+                .pos = self.position,
+                .x = lin_x.off,
+                .xs = lin_x.stride,
+                .y = o.off,
+                .ys = o.stride,
+                .z = lin_out.off,
+                .n = 2048,
+                .m = 6144,
+                .capacity = self.program.states[cv.src].capacity(self.batch, self.context),
+                .taps = cv.taps,
+            },
+            .count = 1,
+        };
+        Engine.quantParams(&px.p, w_lin);
+        px.mat[0] = .{ .w = w_conv.tensor.offset, .sdtype = @backingInt(w_conv.tensor.dtype) };
+        self.ctx.nano_dispatch_flags = null;
+        try gpu.dispatch(self.ctx, "mk_lfm_conv_inproj_2048", &.{ qb[0], qb[1], qb[2], w_conv.buffer, self.caches[cv.src].?, self.arena }, &px, 1024 * 128, 128);
+        return true;
+    }
+    return false;
+}
+
 /// Encode the whole program for one row at position `pos`; `gen` set: a gate
 /// first, and the embedding reads the gate word (mk_d2_embed_gated).
 fn d2Encode(self: *Engine, pos: u32, gen: ?u32) !void {
@@ -5147,7 +5232,17 @@ fn d2Encode(self: *Engine, pos: u32, gen: ?u32) !void {
     }
     const active_steps = self.decode_steps orelse self.steps;
     const active_indep = self.decode_independent orelse self.independent_launches;
-    for (active_steps, 0..) |step, step_i| {
+    var step_i: usize = 0;
+    while (step_i < active_steps.len) : (step_i += 1) {
+        const step = active_steps[step_i];
+        if (self.knobs.decode_q4_fast and step_i + 1 < active_steps.len) {
+            if (try tryFuseLfmDecodePair(self, step, active_steps[step_i + 1])) {
+                self.argmax_fused_groups = 0;
+                self.force_barrier = false;
+                step_i += 1;
+                continue;
+            }
+        }
         if (active_indep) |v| {
             // When gated, step 0 needs a barrier after mk_d2_gate_packed before running.
             if (((gen == null and step_i == 0) or (step_i > 0 and v[step_i])) and !self.force_barrier) self.ctx.nano_dispatch_flags = gpu.d2_concurrent;
