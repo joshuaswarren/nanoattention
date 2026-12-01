@@ -272,6 +272,13 @@ pub const Engine = struct {
     relative_half: ?[]?metal.Buffer = null,
     /// knobs.lfm_kv_bf16: BF16 KV mirrors for GQA=4 attention ops.
     kv_half: ?[]?metal.Buffer = null,
+    /// Scratch states eligible to stay BF16-packed across prefill LFM QMM/GLU/Attention steps.
+    lfm_bf16_state_ok: ?[]bool = null,
+    lfm_bf16_active: ?[]bool = null,
+    lfm_bf16_any: bool = false,
+    lfm_bf16_rows: u32 = 0,
+    lfm_bf16_just_set: ?u32 = null,
+    cur_head: bool = false,
     stripe_parts: ?metal.Buffer = null,
     /// Stripe records of the batched striped attention: batch x heads x max_prefill_stripes.
     prefill_parts: ?metal.Buffer = null,
@@ -695,6 +702,73 @@ pub const Engine = struct {
                 else => {},
             };
         }
+        var lfm_bf16_state_ok: ?[]bool = null;
+        errdefer if (lfm_bf16_state_ok) |v| gpa.free(v);
+        var lfm_bf16_active: ?[]bool = null;
+        errdefer if (lfm_bf16_active) |v| gpa.free(v);
+        if (knobs.mlx_bf16_qmm) {
+            const ok = try gpa.alloc(bool, n);
+            const has_reader = try gpa.alloc(bool, n);
+            defer gpa.free(has_reader);
+            @memset(has_reader, false);
+            for (program.states, 0..) |s, id| {
+                ok[id] = s.kind == .scratch and s.width >= 64 and s.width % 64 == 0 and offsets[id] % 4 == 0;
+            }
+            ok[program.tokens.state] = false;
+            ok[program.logits.state] = false;
+            ok[program.next.state] = false;
+            for (program.traces) |t| ok[t.view.state] = false;
+            if (program.draft_final_norm) |dfn| ok[dfn.view.state] = false;
+            const defined_in_head = try gpa.alloc(bool, n);
+            defer gpa.free(defined_in_head);
+            @memset(defined_in_head, false);
+            for (program.ops, 0..) |op, op_i| {
+                var reads: [3]?ir.View = undefined;
+                var write: ?ir.View = null;
+                plan.access(op, &reads, &write);
+                if (op_i < head_start) {
+                    switch (op) {
+                        .linear => |l| {
+                            const id = l.x.state;
+                            has_reader[id] = true;
+                            if (ok[id]) {
+                                const s = program.states[id];
+                                const w = bound[l.w];
+                                const q = w.quant orelse {
+                                    ok[id] = false;
+                                    continue;
+                                };
+                                if (l.x.col != 0 or l.x.width != s.width or l.input_bf16 or
+                                    !q4Fast(w, l.x.width) or q.group_size != 64 or
+                                    q.scale_dtype != 2 or q.bias_dtype != 2 or
+                                    w.tensor.offset % 2 != 0 or q.scale_offset % 2 != 0 or q.bias_offset % 2 != 0)
+                                {
+                                    ok[id] = false;
+                                }
+                            }
+                        },
+                        else => {
+                            for (reads) |maybe_v| if (maybe_v) |v| {
+                                ok[v.state] = false;
+                            };
+                        },
+                    }
+                } else {
+                    for (reads) |maybe_v| if (maybe_v) |v| {
+                        if (!defined_in_head[v.state]) ok[v.state] = false;
+                    };
+                    if (write) |w| {
+                        const s = program.states[w.state];
+                        if (w.col == 0 and w.width == s.width) defined_in_head[w.state] = true;
+                    }
+                }
+            }
+            for (0..n) |id| ok[id] = ok[id] and has_reader[id];
+            lfm_bf16_state_ok = ok;
+            const act = try gpa.alloc(bool, n);
+            @memset(act, false);
+            lfm_bf16_active = act;
+        }
         // knobs.relative_bias16 / knobs.relative_inline_bias: qualify bias states with 2 users (producer + relative_attention).
         var bias16_ok: ?[]bool = null;
         errdefer if (bias16_ok) |v| gpa.free(v);
@@ -1080,6 +1154,8 @@ pub const Engine = struct {
             .relative_parts = relative_parts,
             .relative_half = relative_half,
             .kv_half = kv_half,
+            .lfm_bf16_state_ok = lfm_bf16_state_ok,
+            .lfm_bf16_active = lfm_bf16_active,
             .stripe_parts = stripe_parts,
             .prefill_parts = prefill_parts,
             .lsa_layers = lsa_layers,
@@ -1147,6 +1223,8 @@ pub const Engine = struct {
             for (kh) |h| if (h) |b| b.deinit();
             self.gpa.free(kh);
         }
+        if (self.lfm_bf16_state_ok) |v| self.gpa.free(v);
+        if (self.lfm_bf16_active) |v| self.gpa.free(v);
         if (self.stripe_parts) |b| b.deinit();
         if (self.prefill_parts) |b| b.deinit();
         if (self.lsa_slot_valid) |sv| self.gpa.free(sv);
@@ -1187,6 +1265,7 @@ pub const Engine = struct {
         self.d2_last = null;
         self.prep_key = null;
         self.x2_key = null;
+        self.clearLfmBf16();
         if (self.lsa_slot_valid) |sv| @memset(sv, null);
         self.out_end = if (self.out_end > rewound and self.out_first <= self.out_end - rewound) self.out_end - rewound else 0;
         if (self.out_end == 0) self.out_first = 0;
@@ -1203,6 +1282,7 @@ pub const Engine = struct {
             if (mb) |buf| @memset(buf.floats(), 0);
         };
         self.d2_last = null;
+        self.clearLfmBf16();
         self.d2_gate_disabled = false;
         self.d2_run_redos = 0;
         self.d2_slow_streak = 0;
@@ -1289,6 +1369,7 @@ pub const Engine = struct {
         self.position = position;
         self.failed = false;
         self.d2_last = null;
+        self.clearLfmBf16();
         self.d2_gate_disabled = false;
         self.d2_run_redos = 0;
         self.d2_slow_streak = 0;
@@ -1388,9 +1469,11 @@ pub const Engine = struct {
         self.cur_T = T;
         self.cur_out_first = out_first;
         self.cur_traced = trace != null;
+        self.cur_head = false;
         if (self.lsa_slot_valid) |sv| @memset(sv, null);
         self.prep_key = null;
         self.x2_key = null; // climb 2, exact prefill
+        self.clearLfmBf16();
         self.expert_routes = null;
         self.expert_up_bf16 = null;
         self.exl3_meta_key = null;
@@ -1415,6 +1498,8 @@ pub const Engine = struct {
             const step = active_steps[step_i];
             const first = step.first();
             const head = first >= (if (trace != null) self.program.head_start else self.head_start);
+            self.cur_head = head;
+            if (head) self.clearLfmBf16();
             const step_out_first = if (self.capture != null and first <= capture_head_end) trim_first else out_first;
             if (head and step_out_first == T) break;
             var row0: u32 = if (head) step_out_first else 0;
@@ -1478,6 +1563,7 @@ pub const Engine = struct {
                 skipped_barrier = false;
                 self.force_barrier = false;
                 defer self.ctx.nano_dispatch_flags = null;
+                self.lfm_bf16_just_set = null;
                 switch (step) {
                     .op => |i| {
                         const op = self.program.ops[i];
@@ -1516,6 +1602,16 @@ pub const Engine = struct {
                         try encodeFused(self, step, row0, T - row0);
                     },
                 }
+                if (self.lfm_bf16_any) {
+                    const s0 = step.first();
+                    for (self.program.ops[s0 .. s0 + step.len()]) |op| {
+                        var reads: [3]?ir.View = undefined;
+                        var write: ?ir.View = null;
+                        plan.access(op, &reads, &write);
+                        if (write) |w| self.lfmBf16Written(w);
+                    }
+                }
+                self.lfm_bf16_just_set = null;
             }
             if (early_on) {
                 const disp = self.ctx.stats().dispatches - before.dispatches;
@@ -1815,6 +1911,60 @@ pub const Engine = struct {
         if (self.x2_key) |k| if (k.state == out.state and k.col < out.col + out.width and out.col < k.col + k.width) {
             self.x2_key = null;
         };
+    }
+
+    fn clearLfmBf16(self: *Engine) void {
+        if (self.lfm_bf16_any) {
+            if (self.lfm_bf16_active) |act| @memset(act, false);
+            self.lfm_bf16_any = false;
+        }
+        self.lfm_bf16_rows = 0;
+        self.lfm_bf16_just_set = null;
+    }
+    fn lfmBf16CanWrite(self: *const Engine, v: ir.View, row0: u32, rows: u32) bool {
+        const ok = self.lfm_bf16_state_ok orelse return false;
+        return self.knobs.mlx_bf16_qmm and self.knobs.tail_trim == 0 and self.row_needs == null and
+            row0 == 0 and rows >= 64 and (self.lfm_bf16_rows == 0 or self.lfm_bf16_rows == rows) and
+            !self.cur_traced and !self.cur_head and self.tap == null and self.capture == null and
+            v.col == 0 and v.width == self.program.states[v.state].width and ok[v.state];
+    }
+    fn lfmBf16IsActive(self: *const Engine, v: ir.View, row0: u32, rows: u32) bool {
+        if (!self.lfm_bf16_any or row0 != 0 or self.lfm_bf16_rows != rows or v.col != 0) return false;
+        const act = self.lfm_bf16_active orelse return false;
+        return act[v.state];
+    }
+    fn lfmBf16Written(self: *Engine, out: ir.View) void {
+        if (!self.lfm_bf16_any or self.program.states[out.state].kind != .scratch) return;
+        const act = self.lfm_bf16_active orelse return;
+        const start: u64 = self.offsets[out.state];
+        const end: u64 = start + @as(u64, self.batch) * self.program.states[out.state].width;
+        var any = false;
+        for (act, 0..) |*live, id| {
+            if (!live.*) continue;
+            if (self.lfm_bf16_just_set != null and id == self.lfm_bf16_just_set.?) {
+                any = true;
+                continue;
+            }
+            const a_off: u64 = self.offsets[id];
+            const a_end: u64 = a_off + @as(u64, self.batch) * self.program.states[id].width;
+            if (id == out.state or (start < a_end and a_off < end)) {
+                live.* = false;
+            } else {
+                any = true;
+            }
+        }
+        self.lfm_bf16_any = any;
+        if (!any) self.lfm_bf16_rows = 0;
+    }
+    fn setLfmBf16Active(self: *Engine, v: ir.View, row0: u32, rows: u32) void {
+        _ = row0;
+        const act = self.lfm_bf16_active orelse return;
+        self.lfm_bf16_just_set = null;
+        self.lfmBf16Written(v);
+        act[v.state] = true;
+        self.lfm_bf16_any = true;
+        self.lfm_bf16_rows = rows;
+        self.lfm_bf16_just_set = v.state;
     }
 
     fn canPairExpertBf16(self: *const Engine, eu: @FieldType(ir.Op, "expert_gate_up"), ed: @FieldType(ir.Op, "expert_down"), rows: u32) bool {
@@ -2697,6 +2847,7 @@ pub const Engine = struct {
                 p.n = l.x.width;
                 p.m = l.out.width;
                 const qb = quantBuffers(w);
+                defer self.lfmBf16Written(l.out);
                 if (w.exl3) |ex| {
                     try self.exl3DenseLinear(w, ex, &p, l.input_bf16);
                     self.prepWritten(l.out);
@@ -2761,8 +2912,9 @@ pub const Engine = struct {
                     return;
                 }
                 if (rows >= 64 and self.knobs.mlx_bf16_qmm and lfmQmmApplies(w, &p)) {
+                    const x16 = self.lfmBf16IsActive(l.x, row0, rows);
                     const tgs = ((@as(usize, p.m) + 15) / 16) * ((@as(usize, rows) + 63) / 64);
-                    try gpu.dispatch(self.ctx, "mk_lfm_qmm_bf16_g64", &.{ qb[0], qb[1], qb[2], self.arena }, &p, tgs * 64, 64);
+                    try gpu.dispatch(self.ctx, if (x16) "mk_lfm_qmm_bf16_g64_x16" else "mk_lfm_qmm_bf16_g64", &.{ qb[0], qb[1], qb[2], self.arena }, &p, tgs * 64, 64);
                     self.prepWritten(l.out);
                     self.x2Written(l.out);
                     return;
@@ -2801,7 +2953,7 @@ pub const Engine = struct {
                         if (p.n == 2048) {
                             try gpu.dispatch(self.ctx, "mk_lfm_q4_splitk_2048", &.{ qb[0], qb[1], qb[2], self.arena }, &p, @as(usize, tgs) * 128, 128);
                         } else {
-                            try gpu.dispatch(self.ctx, "mk_lfm_q4_splitk_7680", &.{ qb[0], qb[1], qb[2], self.arena }, &p, @as(usize, tgs) * 256, 256);
+                            try gpu.dispatch(self.ctx, "mk_lfm_q4_splitk_7680", &.{ qb[0], qb[1], qb[2], self.arena }, &p, @as(usize, tgs) * 480, 480);
                         }
                     } else {
                         const R = if (rows == 1) self.knobs.decode_rows else self.knobs.prefill_rows;
@@ -3850,6 +4002,8 @@ fn encodeFused(self: *Engine, step: plan.Step, row0: u32, rows: u32) !void {
         .bf16_cast => |i| try self.encodeRound(ops[i], row0, rows, true),
         .projections => |m| if (rows >= 64 and self.knobs.mlx_bf16_qmm and try encodeLfmMulti(self, ops[m.first..][0..m.count], row0, rows)) {
             return;
+        } else if (self.lfmBf16IsActive(ops[m.first].linear.x, row0, rows)) {
+            for (0..m.count) |k| try self.encode(ops[m.first + k], row0, rows);
         } else if (rows > 1 and (self.prep != null or self.splitk != null or self.x2prep != null)) {
             // prefill-mlx (knob mlx_multi): the unsplit ones in one launch, the rest alone.
             var done: [4]bool = @splat(false);
@@ -3901,6 +4055,13 @@ fn encodeFused(self: *Engine, step: plan.Step, row0: u32, rows: u32) !void {
             if (rows >= 64 and self.knobs.mlx_bf16_qmm and try encodeLfmGlu(self, l0, l1, b, row0, rows)) {
                 self.prepWritten(b.out);
                 self.x2Written(b.out);
+                return;
+            }
+            if (self.lfmBf16IsActive(l0.x, row0, rows)) {
+                for (0..3) |k| try self.encode(ops[i + k], row0, rows);
+                self.x2Written(b.out);
+                self.prepWritten(b.out);
+                self.lfmBf16Written(b.out);
                 return;
             }
             if (rows > 1 and self.x2prep != null) {
@@ -3985,10 +4146,22 @@ fn encodeFused(self: *Engine, step: plan.Step, row0: u32, rows: u32) !void {
             p.sdtype = @backingInt(w2.tensor.dtype);
             // The add's operand order: r + t (kind 0) or t + r (kind 1).
             p.kind = if (add.a.state == n1.out.state and add.a.col == n1.out.col) 1 else 0;
-            const tg = gpu.normThreads(n1.group);
-            // decode climb 2 (knob d2_norm_regs): operands in registers, single-row forwards.
-            const regs = self.knobs.d2_norm_regs and rows == 1 and n1.group <= 4 * tg;
-            try gpu.dispatch(self.ctx, if (regs) "mk_d2_norm_add_norm" else "mk_norm_add_norm", &.{ w1.buffer, self.arena }, &p, @as(usize, rows) * tg, tg);
+            const lfm_out16 = self.knobs.mlx_bf16_qmm and rows >= 64 and n1.group == 2048 and
+                y.off % 4 == 0 and y.stride % 4 == 0 and
+                r.off % 4 == 0 and r.stride % 4 == 0 and
+                o.off % 4 == 0 and o.stride % 4 == 0 and
+                self.lfmBf16CanWrite(n2.out, row0, rows);
+            if (lfm_out16) {
+                try gpu.dispatch(self.ctx, "mk_lfm_norm_add_norm_512_out16", &.{ w1.buffer, self.arena }, &p, @as(usize, rows) * 512, 512);
+                self.setLfmBf16Active(n2.out, row0, rows);
+            } else if (rows == 1 and self.knobs.decode_q4_fast and self.knobs.d2_norm_regs and n1.group == 2048) {
+                try gpu.dispatch(self.ctx, "mk_lfm_norm_add_norm_512", &.{ w1.buffer, self.arena }, &p, 512, 512);
+            } else {
+                const tg = gpu.normThreads(n1.group);
+                // decode climb 2 (knob d2_norm_regs): operands in registers, single-row forwards.
+                const regs = self.knobs.d2_norm_regs and rows == 1 and n1.group <= 4 * tg;
+                try gpu.dispatch(self.ctx, if (regs) "mk_d2_norm_add_norm" else "mk_norm_add_norm", &.{ w1.buffer, self.arena }, &p, @as(usize, rows) * tg, tg);
+            }
         },
         .conv => |i| {
             const m0 = ops[i].binary;
@@ -5200,7 +5373,7 @@ fn tryFuseLfmDecodePair(self: *Engine, step: plan.Step, next_step: plan.Step) !b
         Engine.quantParams(&px.p, w_lin);
         px.mat[0] = .{ .w = w_conv.tensor.offset, .sdtype = @backingInt(w_conv.tensor.dtype) };
         self.ctx.nano_dispatch_flags = null;
-        try gpu.dispatch(self.ctx, "mk_lfm_conv_inproj_2048", &.{ qb[0], qb[1], qb[2], w_conv.buffer, self.caches[cv.src].?, self.arena }, &px, 1024 * 128, 128);
+        try gpu.dispatch(self.ctx, "mk_lfm_conv_inproj_2048", &.{ qb[0], qb[1], qb[2], w_conv.buffer, self.caches[cv.src].?, self.arena }, &px, 2048 * 128, 128);
         return true;
     }
     return false;
@@ -5215,8 +5388,10 @@ fn d2Encode(self: *Engine, pos: u32, gen: ?u32) !void {
     self.cur_T = 1;
     self.cur_out_first = 0;
     self.cur_traced = false;
+    self.cur_head = false;
     self.prep_key = null;
     self.x2_key = null; // exact prefill's prepared inputs: single-row forwards never use them
+    self.clearLfmBf16();
     self.expert_routes = null;
     self.expert_up_bf16 = null;
     self.bias16 = null;
@@ -5714,8 +5889,19 @@ fn encodeMlxAttention(self: *Engine, a: @FieldType(ir.Op, "attention"), gate: ?@
     p.capacity = self.program.states[a.keys].capacity(self.batch, self.context);
     if (self.knobs.mlx_bf16_qmm and self.knobs.mlx_attention2 and mlx2AttentionApplies(&p) and a.dim == 128) {
         if (self.kv_half) |kh| if (kh[a.keys] != null and kh[a.values] != null) {
+            const out_view = if (gate) |b| b.out else a.out;
+            const out16 = self.lfmBf16CanWrite(out_view, row0, rows) and o.stride % 2 == 0;
+            const kname: [:0]const u8 = if (gate != null)
+                (if (out16) "mk_lfm_attention_bf16_gated_out16" else "mk_lfm_attention_bf16_gated")
+            else
+                (if (out16) "mk_lfm_attention_bf16_out16" else "mk_lfm_attention_bf16");
             const tgs = @as(usize, (p.rows + 31) / 32) * p.heads;
-            try gpu.dispatch(self.ctx, if (gate != null) "mk_lfm_attention_bf16_gated" else "mk_lfm_attention_bf16", &.{ self.arena, kh[a.keys].?, kh[a.values].? }, &p, tgs * 128, 128);
+            try gpu.dispatch(self.ctx, kname, &.{ self.arena, kh[a.keys].?, kh[a.values].? }, &p, tgs * 128, 128);
+            if (out16) {
+                self.setLfmBf16Active(out_view, row0, rows);
+            } else {
+                self.lfmBf16Written(out_view);
+            }
             return true;
         };
     }
@@ -5841,10 +6027,12 @@ fn encodeLfmMulti(self: *Engine, lin: []const ir.Op, row0: u32, rows: u32) !bool
         x.mat[k] = mat(self, w, l.out);
         tgs += @as(usize, (l.out.width + 15) / 16) * ((rows + 63) / 64);
     }
-    try gpu.dispatch(self.ctx, "mk_lfm_multi_bf16_g64", &.{ w0.buffer, self.arena }, &x, tgs * 64, 64);
+    const x16 = self.lfmBf16IsActive(l0.x, row0, rows);
+    try gpu.dispatch(self.ctx, if (x16) "mk_lfm_multi_bf16_g64_x16" else "mk_lfm_multi_bf16_g64", &.{ w0.buffer, self.arena }, &x, tgs * 64, 64);
     for (lin) |op| {
         self.prepWritten(op.linear.out);
         self.x2Written(op.linear.out);
+        self.lfmBf16Written(op.linear.out);
     }
     return true;
 }
@@ -5871,8 +6059,19 @@ fn encodeLfmGlu(self: *Engine, l0: @FieldType(ir.Op, "linear"), l1: @FieldType(i
     if (!lfmQmmApplies(w0, &x.p) or !lfmQmmApplies(w1, &x.p)) return false;
     x.mat[0] = mat(self, w0, l0.out);
     x.mat[1] = mat(self, w1, l1.out);
+    const x16 = self.lfmBf16IsActive(l0.x, row0, rows);
+    const out16 = self.lfmBf16CanWrite(b.out, row0, rows) and o.stride % 2 == 0;
+    const kname: [:0]const u8 = if (x16)
+        (if (out16) "mk_lfm_glu_bf16_g64_x16_out16" else "mk_lfm_glu_bf16_g64_x16")
+    else
+        (if (out16) "mk_lfm_glu_bf16_g64_out16" else "mk_lfm_glu_bf16_g64");
     const tgs = @as(usize, (l0.out.width + 15) / 16) * ((rows + 63) / 64);
-    try gpu.dispatch(self.ctx, "mk_lfm_glu_bf16_g64", &.{ w0.buffer, self.arena }, &x, tgs * 64, 64);
+    try gpu.dispatch(self.ctx, kname, &.{ w0.buffer, self.arena }, &x, tgs * 64, 64);
+    if (out16) {
+        self.setLfmBf16Active(b.out, row0, rows);
+    } else {
+        self.lfmBf16Written(b.out);
+    }
     return true;
 }
 
