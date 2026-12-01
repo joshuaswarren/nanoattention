@@ -307,7 +307,7 @@ test "lfm_fast: split-K Q4 decode linear, multi and GLU match reference within f
         var p_new = p_ref;
         p_new.y = k + m + 4;
         if (k == 2048) {
-            try gpu.dispatch(ctx, "mk_lfm_q4_splitk_2048", &.{ wbuf, wbuf, wbuf, arena }, &p_new, ((m + 1) / 2) * 128, 128);
+            try gpu.dispatch(ctx, "mk_lfm_q4_splitk_2048", &.{ wbuf, wbuf, wbuf, arena }, &p_new, m * 128, 128);
         } else {
             try gpu.dispatch(ctx, "mk_lfm_q4_splitk_7680", &.{ wbuf, wbuf, wbuf, arena }, &p_new, ((m + 1) / 2) * 480, 480);
         }
@@ -345,7 +345,7 @@ test "lfm_fast: split-K Q4 decode linear, multi and GLU match reference within f
         var x2 = x;
         x2.mat[0].y = k + 64;
         x2.mat[1].y = k + 96;
-        try gpu.dispatch(ctx, "mk_lfm_multi_q4_splitk_2048", &.{ wbuf, arena }, &x2, (((m0 + 1) / 2) + ((m1 + 1) / 2)) * 128, 128);
+        try gpu.dispatch(ctx, "mk_lfm_multi_q4_splitk_2048", &.{ wbuf, arena }, &x2, (m0 + m1) * 128, 128);
 
         var g_ref: gpu.ParamsX = .{ .p = .{ .rows = 1, .x = 0, .xs = k, .y = k + 128, .ys = m0, .n = k, .group = group }, .count = 2, .act_a = 1, .act_b = 0, .kind = 1 };
         g_ref.mat[0] = x.mat[0];
@@ -564,11 +564,11 @@ test "lfm_fast: BF16 MMA prefill kernels match mk_mlx2 within BF16 tolerance (ra
     xg.mat[1] = .{ .w = off2, .s = off2 + wb1, .b = off2 + wb1 + sb1, .m = n1, .sdtype = 2, .bdtype = 2 };
     try gpu.dispatch(ctx, "mk_mlx2_glu_bf16_g64", &.{ wbuf, arena }, &xg, ((n1 + 15) / 16) * ((M + 63) / 64) * 64, 64);
     xg.p.y = y_glu_new;
-    try gpu.dispatch(ctx, "mk_lfm_glu_bf16_g64", &.{ wbuf, arena }, &xg, ((n1 + 15) / 16) * ((M + 63) / 64) * 64, 64);
+    try gpu.dispatch(ctx, "mk_lfm_glu_bf16_g64", &.{ wbuf, arena }, &xg, ((n1 + 15) / 16) * ((M + 127) / 128) * 128, 128);
     xg.p.x = x16_off;
     xg.p.y = y_glu_x16_out16;
     xg.p.ys = yn1_16;
-    try gpu.dispatch(ctx, "mk_lfm_glu_bf16_g64_x16_out16", &.{ wbuf, arena }, &xg, ((n1 + 15) / 16) * ((M + 63) / 64) * 64, 64);
+    try gpu.dispatch(ctx, "mk_lfm_glu_bf16_g64_x16_out16", &.{ wbuf, arena }, &xg, ((n1 + 15) / 16) * ((M + 127) / 128) * 128, 128);
     try ctx.finish();
 
     for (af[y_qmm_ref..][0 .. M * yn0], af[y_qmm_new..][0 .. M * yn0]) |ev, av| try closeVal(ev, av, 3e-2 * @max(@as(f32, 1.0), @abs(ev)));

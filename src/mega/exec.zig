@@ -2949,11 +2949,10 @@ pub const Engine = struct {
                     } else if (rows == 1 and self.knobs.decode_q4_fast and p.group == 64 and p.sdtype == 2 and p.bdtype == 2 and
                         p.x % 4 == 0 and ((p.n == 2048 and p.m < 16384) or p.n == 7680))
                     {
-                        const tgs = (p.m + 1) / 2;
                         if (p.n == 2048) {
-                            try gpu.dispatch(self.ctx, "mk_lfm_q4_splitk_2048", &.{ qb[0], qb[1], qb[2], self.arena }, &p, @as(usize, tgs) * 128, 128);
+                            try gpu.dispatch(self.ctx, "mk_lfm_q4_splitk_2048", &.{ qb[0], qb[1], qb[2], self.arena }, &p, @as(usize, p.m) * 128, 128);
                         } else {
-                            try gpu.dispatch(self.ctx, "mk_lfm_q4_splitk_7680", &.{ qb[0], qb[1], qb[2], self.arena }, &p, @as(usize, tgs) * 480, 480);
+                            try gpu.dispatch(self.ctx, "mk_lfm_q4_splitk_7680", &.{ qb[0], qb[1], qb[2], self.arena }, &p, @as(usize, (p.m + 1) / 2) * 480, 480);
                         }
                     } else {
                         const R = if (rows == 1) self.knobs.decode_rows else self.knobs.prefill_rows;
@@ -4032,7 +4031,7 @@ fn encodeFused(self: *Engine, step: plan.Step, row0: u32, rows: u32) !void {
                     @intFromPtr(q.biases.handle) != @intFromPtr(w0.buffer.handle)) same_buf = false;
                 x.mat[k] = mat(self, w, l.out);
                 if (x.mat[k].sdtype != 2 or x.mat[k].bdtype != 2) splitk_ok = false;
-                splitk_tgs += (l.out.width + 1) / 2;
+                splitk_tgs += l.out.width;
             }
             if (splitk_ok and same_buf) {
                 try gpu.dispatch(self.ctx, "mk_lfm_multi_q4_splitk_2048", &.{ w0.buffer, self.arena }, &x, splitk_tgs * 128, 128);
@@ -6065,8 +6064,8 @@ fn encodeLfmGlu(self: *Engine, l0: @FieldType(ir.Op, "linear"), l1: @FieldType(i
         (if (out16) "mk_lfm_glu_bf16_g64_x16_out16" else "mk_lfm_glu_bf16_g64_x16")
     else
         (if (out16) "mk_lfm_glu_bf16_g64_out16" else "mk_lfm_glu_bf16_g64");
-    const tgs = @as(usize, (l0.out.width + 15) / 16) * ((rows + 63) / 64);
-    try gpu.dispatch(self.ctx, kname, &.{ w0.buffer, self.arena }, &x, tgs * 64, 64);
+    const tgs = @as(usize, (l0.out.width + 15) / 16) * ((rows + 127) / 128);
+    try gpu.dispatch(self.ctx, kname, &.{ w0.buffer, self.arena }, &x, tgs * 128, 128);
     if (out16) {
         self.setLfmBf16Active(b.out, row0, rows);
     } else {
