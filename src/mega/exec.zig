@@ -582,12 +582,12 @@ pub const Engine = struct {
             for (program.ops) |op| switch (op) {
                 // After the lists: 32 segment counts an expert (knobs.expert_lists_split, MK_LIST_SEGS),
                 // or compact tile table (expert_off + tile_count + sorted_routes + tileE + tileR).
-                .expert_gate_up => |e| if (e.bank.exl3_layer == null) {
+                .expert_gate_up => |e| if (e.bank.exl3_layer == null and e.bank.mlx_gate == null) {
                     const pairs = @as(usize, tile_rows) * e.top_k;
                     const compact = @as(usize, e.experts) + 3 + pairs + 4 * inkling_plan.moeMaxTiles(e.experts, @intCast(pairs));
                     lists = @max(lists, @max(@as(usize, e.experts) * (pairs + 1 + list_segments), compact));
                 },
-                .expert_down => |e| if (e.bank.exl3_layer == null) {
+                .expert_down => |e| if (e.bank.exl3_layer == null and e.bank.mlx_down == null) {
                     const pairs = @as(usize, tile_rows) * e.top_k;
                     const compact = @as(usize, e.experts) + 3 + pairs + 4 * inkling_plan.moeMaxTiles(e.experts, @intCast(pairs));
                     lists = @max(lists, @max(@as(usize, e.experts) * (pairs + 1 + list_segments), compact));
@@ -1715,6 +1715,8 @@ pub const Engine = struct {
                 self.exl3_scratch != null and rows <= self.exl3_tile_rows and
                 u_k % 128 == 0 and u_n % 128 == 0 and d_n % 128 == 0;
         }
+        if (eu.bank.mlx_gate != null or eu.bank.mlx_up != null or eu.bank.mlx_down != null or
+            ed.bank.mlx_gate != null or ed.bank.mlx_up != null or ed.bank.mlx_down != null) return false;
         const u_w = self.bound[eu.bank.payload];
         const d_w = self.bound[ed.bank.payload];
         const u_nvfp4 = eu.bank.amax != null;
@@ -1903,6 +1905,7 @@ pub const Engine = struct {
         return switch (bits) {
             2 => "mk_exl3_dec1_16_k2",
             3 => "mk_exl3_dec1_16_k3",
+            4 => "mk_exl3_dec1_16_k4",
             else => "mk_exl3_dec1_16_any",
         };
     }
@@ -1911,11 +1914,13 @@ pub const Engine = struct {
         if (rows <= 8) return switch (bits) {
             2 => "mk_exl3_grouped_mma_m8_k2",
             3 => "mk_exl3_grouped_mma_m8_k3",
+            4 => "mk_exl3_grouped_mma_m8_k4",
             else => "mk_exl3_grouped_mma_m8_any",
         };
         return switch (bits) {
             2 => "mk_exl3_grouped_mma_m16_k2",
             3 => "mk_exl3_grouped_mma_m16_k3",
+            4 => "mk_exl3_grouped_mma_m16_k4",
             else => "mk_exl3_grouped_mma_m16_any",
         };
     }
@@ -1924,11 +1929,13 @@ pub const Engine = struct {
         if (rows <= 8) return switch (bits) {
             2 => "mk_exl3_dense_mma_m8_k2",
             3 => "mk_exl3_dense_mma_m8_k3",
+            4 => "mk_exl3_dense_mma_m8_k4",
             else => "mk_exl3_dense_mma_m8_any",
         };
         return switch (bits) {
             2 => "mk_exl3_dense_mma_m16_k2",
             3 => "mk_exl3_dense_mma_m16_k3",
+            4 => "mk_exl3_dense_mma_m16_k4",
             else => "mk_exl3_dense_mma_m16_any",
         };
     }
@@ -2250,10 +2257,75 @@ pub const Engine = struct {
         self.force_barrier = true;
     }
 
+    fn mlxAffineExpertProjection(self: *Engine, bank: ir.PackedProjection, x: ir.View, routes: ir.View, out: ir.View, p: *gpu.ExpertParams, down: bool, input_bf16: bool) !void {
+        const xv = self.words(x);
+        const rv = self.words(routes);
+        const ov = self.words(out);
+        var mp: gpu.MlxMoeParams = .{
+            .rows = p.rows,
+            .row0 = p.row0,
+            .x = xv.off,
+            .xs = xv.stride,
+            .routes = rv.off,
+            .rs = rv.stride,
+            .y = ov.off,
+            .ys = ov.stride,
+            .k = p.k,
+            .n = p.n,
+            .experts = p.experts,
+            .top_k = p.top_k,
+            .flags = (if (p.round_bf16 != 0) gpu.mlx_moe_flag_round_bf16 else 0) |
+                (if (input_bf16) gpu.mlx_moe_flag_input_bf16 else 0),
+            .gate_cap = p.gate_cap,
+            .up_cap = p.up_cap,
+        };
+        if (down) {
+            const dw = self.bound[bank.mlx_down.?];
+            const dq = dw.quant orelse return error.MissingQuantizationScales;
+            mp.w0 = dw.tensor.offset;
+            mp.s0 = dq.scale_offset;
+            mp.b0 = dq.bias_offset;
+            mp.bits0 = dq.bits;
+            mp.group = dq.group_size;
+            mp.sdtype0 = dq.scale_dtype;
+            mp.bdtype0 = dq.bias_dtype;
+            const total_simds: usize = @as(usize, p.rows) * p.n;
+            const threads = ((total_simds + 3) / 4) * 128;
+            try gpu.dispatch(self.ctx, "mk_mlx_expert_down_combine", &.{ self.arena, dw.buffer, dq.scales, dq.biases }, &mp, threads, 128);
+        } else {
+            const gw = self.bound[bank.mlx_gate.?];
+            const gq = gw.quant orelse return error.MissingQuantizationScales;
+            const uw = self.bound[bank.mlx_up.?];
+            const uq = uw.quant orelse return error.MissingQuantizationScales;
+            if (gq.group_size != uq.group_size) return error.InvalidQuantizedWeight;
+            mp.w0 = gw.tensor.offset;
+            mp.s0 = gq.scale_offset;
+            mp.b0 = gq.bias_offset;
+            mp.bits0 = gq.bits;
+            mp.sdtype0 = gq.scale_dtype;
+            mp.bdtype0 = gq.bias_dtype;
+            mp.w1 = uw.tensor.offset;
+            mp.s1 = uq.scale_offset;
+            mp.b1 = uq.bias_offset;
+            mp.bits1 = uq.bits;
+            mp.sdtype1 = uq.scale_dtype;
+            mp.bdtype1 = uq.bias_dtype;
+            mp.group = gq.group_size;
+            const total_simds: usize = @as(usize, p.rows) * p.top_k * p.n;
+            const threads = ((total_simds + 3) / 4) * 128;
+            try gpu.dispatch(self.ctx, "mk_mlx_expert_gate_up_swiglu", &.{ self.arena, gw.buffer, gq.scales, gq.biases, uw.buffer, uq.scales, uq.biases }, &mp, threads, 128);
+        }
+        self.force_barrier = true;
+    }
+
     fn expertProjection(self: *Engine, kernel: [:0]const u8, bank: ir.PackedProjection, x: ir.View, routes: ir.View, out: ir.View, p: *gpu.ExpertParams, count: usize, input_bf16: bool) !void {
         const down = std.mem.eql(u8, kernel, "mk_expert_down");
         if (bank.exl3_layer != null) {
             return self.exl3ExpertProjection(bank, x, routes, out, p, down, input_bf16);
+        }
+        if (bank.mlx_gate != null or bank.mlx_down != null) {
+            self.expert_routes = null;
+            return self.mlxAffineExpertProjection(bank, x, routes, out, p, down, input_bf16);
         }
         // More rows than the route lists and partial sums hold: a tile of rows at a time.
         const tile_rows = expertTileRows(self.knobs);
@@ -5588,13 +5660,25 @@ pub fn q4Fast(w: weights.Weight, cols: u32) bool {
     return q.bits == 4 and q.group_size % 16 == 0 and cols % 16 == 0;
 }
 
-/// Group size from config.json's MLX "quantization" object (0 = unquantized).
+/// Group size from config.json's MLX "quantization" or "quantization_config" object (0 = unquantized).
 pub fn quantGroup(a: std.mem.Allocator, config_bytes: []const u8) !u32 {
     const parsed = try std.json.parseFromSliceLeaky(std.json.Value, a, config_bytes, .{});
     if (parsed != .object) return error.InvalidConfig;
-    const q = parsed.object.get("quantization") orelse return 0;
+    const raw_q = if (parsed.object.get("quantization")) |q| (if (q == .null) null else q) else null;
+    const q = raw_q orelse blk: {
+        const raw_qc = parsed.object.get("quantization_config") orelse return 0;
+        if (raw_qc == .null) return 0;
+        break :blk raw_qc;
+    };
     if (q != .object) return error.InvalidConfig;
-    const g = q.object.get("group_size") orelse return error.InvalidConfig;
+    if (q.object.get("quant_method")) |qm| {
+        if (qm != .null) {
+            if (qm != .string) return error.InvalidConfig;
+            if (!std.mem.eql(u8, qm.string, "affine") and !std.mem.eql(u8, qm.string, "mlx")) return 0;
+        }
+    }
+    const g = q.object.get("group_size") orelse return 0;
+    if (g == .null) return 0;
     return switch (g) {
         .integer => |n| std.math.cast(u32, n) orelse error.InvalidConfig,
         else => error.InvalidConfig,

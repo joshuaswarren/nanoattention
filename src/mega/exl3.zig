@@ -114,6 +114,39 @@ pub fn extractLaneK3(words_u32: *const [24]u32, lane: u32) [8]u16 {
     return out;
 }
 
+/// Lane-parallel K=4 (`halves=8`, 32 u32 words) bitstream extractor for stream elements `p = 8*lane + 0..7`.
+pub fn extractLaneK4(words_u32: *const [32]u32, lane: u32) [8]u16 {
+    const s: u32 = (lane + 31) & 31;
+    const s1: u32 = lane & 31;
+    const raw: u64 = (@as(u64, words_u32[s]) << 32) | @as(u64, words_u32[s1]);
+    var out: [8]u16 = undefined;
+    inline for (0..8) |e| {
+        out[e] = @truncate(raw >> @intCast(28 - 4 * e));
+    }
+    return out;
+}
+
+/// Universal lane-parallel `1..8` bpw bitstream extractor for stream elements `p = 8*lane + 0..7`.
+pub fn extractLaneGeneric(bits: u16, words_u32: []const u32, lane: u32) [8]u16 {
+    std.debug.assert(bits >= 1 and bits <= 8);
+    const b: u32 = bits;
+    const ring: u32 = 256 * b;
+    const words: u32 = 8 * b;
+    std.debug.assert(words_u32.len >= words);
+    var out: [8]u16 = undefined;
+    for (0..8) |e| {
+        const p: u32 = 8 * lane + @as(u32, @intCast(e));
+        const end: u32 = (p + 1) * b;
+        const start: u32 = (end + ring - 16) % ring;
+        const w: u32 = start >> 5;
+        const w1: u32 = if (w + 1 == words) 0 else w + 1;
+        const off: u6 = @intCast(start & 31);
+        const raw: u64 = (@as(u64, words_u32[w]) << 32) | @as(u64, words_u32[w1]);
+        out[e] = @truncate(raw >> (48 - off));
+    }
+    return out;
+}
+
 /// Map stream index `p = 0..255` -> `(row, col)` in a `16x16` `[k, n]` tile.
 pub fn tilePlacement(placement: *[256]Placement) void {
     for (0..256) |p| {
@@ -327,8 +360,8 @@ fn populateProj(
             return error.InvalidExl3Trellis;
         const last_dim = trellis.tensor.shape[2];
         if (last_dim % 16 != 0) return error.InvalidExl3Trellis;
-        const bits: u16 = @intCast(last_dim / 16);
-        if (bits != 2 and bits != 3) return error.UnsupportedExl3Bits;
+        const bits: u16 = std.math.cast(u16, last_dim / 16) orelse return error.UnsupportedExl3Bits;
+        if (bits == 0 or bits > 8) return error.UnsupportedExl3Bits;
 
         var n2: [192]u8 = undefined;
         const suh_name = try std.fmt.bufPrint(&n2, "{s}.{d}.mlp.experts.{d}.{s}.suh", .{ layer_prefix, layer, e, proj });
@@ -491,6 +524,36 @@ test "EXL3 lane-parallel K=2 and K=3 extractors match scalar bitstream states on
             for (0..8) |e| {
                 const p = 8 * lane + e;
                 try std.testing.expectEqual(@as(u16, @intCast(states[p])), got[e]);
+            }
+        }
+    }
+}
+
+test "EXL3 K=4 fast and 1..8 bpw generic extractors match scalar bitstream states on all 256 elements" {
+    var prng = std.Random.DefaultPrng.init(0x5EED_E314);
+    const rng = prng.random();
+    for (1..9) |bits_usize| {
+        const bits: u16 = @intCast(bits_usize);
+        const n_words = tileWords(bits);
+        var tile_i16: [128]i16 = undefined;
+        var tile_u32: [64]u32 = undefined;
+        for (0..n_words) |i| tile_i16[i] = @bitCast(rng.int(u16));
+        for (0..n_words / 2) |i| {
+            const lo: u16 = @bitCast(tile_i16[2 * i]);
+            const hi: u16 = @bitCast(tile_i16[2 * i + 1]);
+            tile_u32[i] = @as(u32, lo) | (@as(u32, hi) << 16);
+        }
+        var states: [256]u32 = undefined;
+        tileStates(bits, tile_i16[0..n_words], &states);
+        for (0..32) |lane| {
+            const gen = extractLaneGeneric(bits, tile_u32[0 .. n_words / 2], @intCast(lane));
+            const k4_got: ?[8]u16 = if (bits == 4) extractLaneK4(@ptrCast(&tile_u32), @intCast(lane)) else null;
+            for (0..8) |e| {
+                const p = 8 * lane + e;
+                try std.testing.expectEqual(@as(u16, @intCast(states[p])), gen[e]);
+                if (k4_got) |k4| {
+                    try std.testing.expectEqual(@as(u16, @intCast(states[p])), k4[e]);
+                }
             }
         }
     }

@@ -1009,6 +1009,35 @@ inline void mk_exl3_lane_states_k3_fast(const device uint *tile, MKExl3K3Lane lp
     out[7] = ushort(aligned >> 27u);
 }
 
+inline void mk_exl3_lane_states_k4_fast(const device uint *tile, uint lane, thread ushort out[8]) {
+    const uint s = (lane + 31u) & 31u;
+    const uint s1 = lane & 31u;
+    const ulong raw = (ulong(tile[s]) << 32u) | ulong(tile[s1]);
+    out[0] = ushort(raw >> 28u);
+    out[1] = ushort(raw >> 24u);
+    out[2] = ushort(raw >> 20u);
+    out[3] = ushort(raw >> 16u);
+    out[4] = ushort(raw >> 12u);
+    out[5] = ushort(raw >> 8u);
+    out[6] = ushort(raw >> 4u);
+    out[7] = ushort(raw);
+}
+
+inline void mk_exl3_lane_states_generic(const device uint *tile, uint lane, uint bits, thread ushort out[8]) {
+    const uint ring = 256u * bits;
+    const uint words = 8u * bits;
+    #pragma unroll
+    for (uint e = 0u; e < 8u; ++e) {
+        const uint end = (8u * lane + e + 1u) * bits;
+        uint start = end + ring - 16u;
+        if (start >= ring) start -= ring;
+        const uint w = start >> 5u;
+        const uint w1 = (w + 1u == words) ? 0u : (w + 1u);
+        const ulong raw = (ulong(tile[w]) << 32u) | ulong(tile[w1]);
+        out[e] = ushort(raw >> (48u - (start & 31u)));
+    }
+}
+
 // Hoist per-token H128(x * suh) once per row into half-precision `scratch`.
 // Reads `arena` ONCE per `(r, blk)`, rotating `shared_suh_a` (`aux`) and/or `shared_suh_b` (`aux2`).
 // Dispatch: `rows * (k / 128) * 32` threads, group size 128.
@@ -1109,13 +1138,16 @@ kernel void mk_exl3_rotate_in_pairs(device const float *arena [[buffer(0)]],
 
 template <uint Bits, bool McgOnly>
 inline void mk_exl3_decode_lane(const device uint *tile, MKExl3K2Lane k2l, MKExl3K3Lane k3l,
-                                uint e_bits, uint cb, thread half w_out[8]) {
+                                uint lane, uint e_bits, uint cb, thread half w_out[8]) {
     ushort states[8];
     if constexpr (Bits == 2u) mk_exl3_lane_states_k2_fast(tile, k2l, states);
     else if constexpr (Bits == 3u) mk_exl3_lane_states_k3_fast(tile, k3l, states);
+    else if constexpr (Bits == 4u) mk_exl3_lane_states_k4_fast(tile, lane, states);
     else {
         if (e_bits == 2u) mk_exl3_lane_states_k2_fast(tile, k2l, states);
-        else mk_exl3_lane_states_k3_fast(tile, k3l, states);
+        else if (e_bits == 3u) mk_exl3_lane_states_k3_fast(tile, k3l, states);
+        else if (e_bits == 4u) mk_exl3_lane_states_k4_fast(tile, lane, states);
+        else mk_exl3_lane_states_generic(tile, lane, e_bits, states);
     }
     #pragma unroll
     for (uint e = 0u; e < 8u; ++e) {
@@ -1124,7 +1156,7 @@ inline void mk_exl3_decode_lane(const device uint *tile, MKExl3K2Lane k2l, MKExl
 }
 
 // Zero-barrier register FMA + warp shuffle reduction core for M=1 (dec1_16 and grouped/dense t_cnt == 1).
-// Uses branchless K=2/3 lane decoders and matches mk_exl3_reg_batch_core bit-for-bit across rows=1..8.
+// Uses branchless K=2/3/4 lane decoders and matches mk_exl3_reg_batch_core bit-for-bit across rows=1..8.
 template <uint RED_STRIDE, uint Bits, bool McgOnly>
 inline void mk_exl3_reg1_core(
     const device uchar *trellis, uint tile_k_stride, ulong tile_n_byte,
@@ -1143,7 +1175,7 @@ inline void mk_exl3_reg1_core(
     for (uint tk = simd; tk < k_tiles; tk += 4u) {
         const device uint *tile = reinterpret_cast<const device uint *>(trellis + ulong(tk) * tile_k_stride + tile_n_byte);
         half weights[8];
-        mk_exl3_decode_lane<Bits, McgOnly>(tile, k2l, k3l, e_bits, cb, weights);
+        mk_exl3_decode_lane<Bits, McgOnly>(tile, k2l, k3l, lane, e_bits, cb, weights);
 
         const device half *xk = xp + ulong(tk) * 16u;
         const half2 u01 = *reinterpret_cast<const device half2 *>(xk + r0);
@@ -1217,7 +1249,7 @@ inline void mk_exl3_reg_batch_core(
     for (uint tk = simd; tk < k_tiles; tk += 4u) {
         const device uint *tile = reinterpret_cast<const device uint *>(trellis + ulong(tk) * tile_k_stride + tile_n_byte);
         half weights[8];
-        mk_exl3_decode_lane<Bits, McgOnly>(tile, k2l, k3l, e_bits, cb, weights);
+        mk_exl3_decode_lane<Bits, McgOnly>(tile, k2l, k3l, lane, e_bits, cb, weights);
         const float w0 = float(weights[0]), w1 = float(weights[1]), w2 = float(weights[2]), w3 = float(weights[3]);
         const float w4 = float(weights[4]), w5 = float(weights[5]), w6 = float(weights[6]), w7 = float(weights[7]);
         const uint tk_off = tk * 16u;
@@ -1362,6 +1394,7 @@ kernel void mk_exl3_dec1_16_##SUFFIX(device const float *arena [[buffer(0)]], de
 }
 MK_EXL3_DEC1_KERNEL(2u, k2)
 MK_EXL3_DEC1_KERNEL(3u, k3)
+MK_EXL3_DEC1_KERNEL(4u, k4)
 MK_EXL3_DEC1_KERNEL(0u, any)
 #undef MK_EXL3_DEC1_KERNEL
 
@@ -1521,7 +1554,7 @@ inline void mk_exl3_grouped_mma_core(const device uchar *trellis, uint tile_k_st
     for (uint tk = simd; tk < k_tiles; tk += 4u) {
         const device uint *tile = reinterpret_cast<const device uint *>(trellis + ulong(tk) * tile_k_stride + tile_n_byte);
         half weights[8];
-        mk_exl3_decode_lane<Bits, McgOnly>(tile, k2l, k3l, e_bits, cb, weights);
+        mk_exl3_decode_lane<Bits, McgOnly>(tile, k2l, k3l, lane, e_bits, cb, weights);
 
         #pragma unroll
         for (uint e = 0u; e < 8u; ++e) {
@@ -1726,6 +1759,7 @@ kernel void mk_exl3_grouped_mma_m8_##SUFFIX(device const uchar *shard [[buffer(0
 }
 MK_EXL3_GROUPED_MMA8(2u, k2)
 MK_EXL3_GROUPED_MMA8(3u, k3)
+MK_EXL3_GROUPED_MMA8(4u, k4)
 MK_EXL3_GROUPED_MMA8(0u, any)
 #undef MK_EXL3_GROUPED_MMA8
 
@@ -1748,6 +1782,7 @@ kernel void mk_exl3_grouped_mma_m##M_VAL##_##SUFFIX(device const uchar *shard [[
 }
 MK_EXL3_GROUPED(16, 2u, k2)
 MK_EXL3_GROUPED(16, 3u, k3)
+MK_EXL3_GROUPED(16, 4u, k4)
 MK_EXL3_GROUPED(16, 0u, any)
 #undef MK_EXL3_GROUPED
 
@@ -1834,6 +1869,7 @@ kernel void mk_exl3_dense_mma_m16_##SUFFIX(device const uchar *trellis_buf [[buf
 }
 MK_EXL3_DENSE_M8(2u, k2)
 MK_EXL3_DENSE_M8(3u, k3)
+MK_EXL3_DENSE_M8(4u, k4)
 MK_EXL3_DENSE_M8(0u, any)
 #undef MK_EXL3_DENSE_M8
 

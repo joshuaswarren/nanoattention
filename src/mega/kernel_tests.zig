@@ -8165,3 +8165,554 @@ test "Engine executes model-agnostic dense EXL3 and ModelOpt NVFP4 linear layers
         }
     }
 }
+
+test "EXL3 K=4 fast and K=6 generic dense + grouped MoE kernels match CPU reference and rows=1 parity" {
+    const exl3 = @import("exl3.zig");
+    var arena_alloc = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_alloc.deinit();
+    const a = arena_alloc.allocator();
+    const ctx = try gpu.open();
+    defer ctx.deinit();
+    var prng = rng(0xE313_4646);
+    const rand = prng.random();
+
+    // 1. Dense EXL3 K=4 (mcg -> k4) and K=6 (inst3 -> any), m8 & m16 vs CPU dequantize & rows=1 parity.
+    {
+        const k_in: u32 = 256;
+        const n_out: u32 = 256;
+        const tk = k_in / 16;
+        const tn = n_out / 16;
+        const max_rows: u32 = 20;
+
+        for ([_]struct { bits: u16, cb: exl3.Codebook }{
+            .{ .bits = 4, .cb = .mcg },
+            .{ .bits = 6, .cb = .inst3 },
+        }) |cfg| {
+            const trellis_words = tk * tn * exl3.tileWords(cfg.bits);
+            const trellis_bytes = trellis_words * 2;
+            const w_off: usize = 8;
+            const suh_off: usize = w_off + trellis_bytes;
+            const svh_off: usize = suh_off + k_in * 2;
+            const w_buf = try ctx.alloc((svh_off + n_out * 2 + 3) / 4);
+            defer w_buf.deinit();
+            const wb = w_buf.structs(u8);
+            for (0..trellis_words) |i| std.mem.writeInt(u16, wb[w_off + i * 2 ..][0..2], rand.int(u16), .little);
+            for (0..k_in) |i| {
+                const h: f16 = @floatCast((rand.float(f32) * 2.0 - 1.0) * 0.35);
+                std.mem.writeInt(u16, wb[suh_off + i * 2 ..][0..2], @bitCast(h), .little);
+            }
+            for (0..n_out) |i| {
+                const h: f16 = @floatCast((rand.float(f32) * 2.0 - 1.0) * 0.25);
+                std.mem.writeInt(u16, wb[svh_off + i * 2 ..][0..2], @bitCast(h), .little);
+            }
+
+            const cpu_w = try a.alloc(f64, @as(usize, k_in) * n_out);
+            const cpu_scratch = try a.alloc(f64, @as(usize, k_in) * n_out * 2);
+            const s16: []const i16 = @alignCast(std.mem.bytesAsSlice(i16, wb[w_off..][0..trellis_bytes]));
+            const u16s: []const f16 = @alignCast(std.mem.bytesAsSlice(f16, wb[suh_off..][0 .. k_in * 2]));
+            const v16s: []const f16 = @alignCast(std.mem.bytesAsSlice(f16, wb[svh_off..][0 .. n_out * 2]));
+            exl3.dequantize(cfg.bits, cfg.cb, s16, tk, tn, u16s, v16s, cpu_w, cpu_scratch);
+
+            const xs: u32 = k_in + 4;
+            const ys: u32 = n_out + 4;
+            const y_ref_off: u32 = max_rows * xs;
+            const y_bat_off: u32 = y_ref_off + max_rows * ys;
+            const arena = try ctx.alloc(y_bat_off + max_rows * ys);
+            defer arena.deinit();
+            const af = arena.floats();
+            const au = arena.structs(u32);
+            for (0..max_rows) |ri| {
+                for (0..k_in) |ci| af[ri * xs + ci] = fp8CpuRoundBf16(rand.floatNorm(f32) * 0.45);
+            }
+
+            const rot_words: usize = (@as(usize, max_rows) * k_in + 1) / 2;
+            const raw_off: u32 = @intCast(((rot_words + 63) / 64) * 64);
+            const scratch = try ctx.alloc(raw_off + @as(usize, max_rows) * n_out);
+            defer scratch.deinit();
+
+            const tile_k_stride: u32 = @intCast(tn * @as(usize, cfg.bits) * 32);
+            const m8_k = if (cfg.bits == 4) "mk_exl3_dense_mma_m8_k4" else "mk_exl3_dense_mma_m8_any";
+            const m16_k = if (cfg.bits == 4) "mk_exl3_dense_mma_m16_k4" else "mk_exl3_dense_mma_m16_any";
+
+            const raw_1_off: u32 = @intCast((((k_in + 1) / 2 + 63) / 64) * 64);
+            for (0..max_rows) |rr_idx| {
+                const rr: u32 = @intCast(rr_idx);
+                try gpu.dispatch(ctx, "mk_exl3_hoist_h128", &.{ arena, w_buf, scratch }, &@as(gpu.Exl3Params, .{
+                    .shared_suh_a = suh_off, .rows = 1, .row0 = rr, .x = 0, .xs = xs, .aux = 0, .k = k_in,
+                    .flags = gpu.exl3_flag_shared_a | gpu.exl3_flag_input_bf16,
+                }), ((k_in / 128 + 3) / 4) * 128, 128);
+                try gpu.dispatch(ctx, m8_k, &.{ w_buf, scratch }, &@as(gpu.Exl3Params, .{
+                    .shared_suh_a = w_off, .rows = 1, .y = raw_1_off, .aux = 0, .aux_s = tile_k_stride,
+                    .aux2_s = @intFromEnum(cfg.cb), .k = k_in, .n = n_out, .bits = cfg.bits,
+                }), tn * 128, 128);
+                try gpu.dispatch(ctx, "mk_exl3_dense_epilogue_h128", &.{ w_buf, scratch, arena }, &@as(gpu.Exl3Params, .{
+                    .shared_suh_b = svh_off, .rows = 1, .row0 = rr, .y = y_ref_off, .ys = ys, .aux = raw_1_off,
+                    .n = n_out, .flags = gpu.exl3_flag_round_bf16,
+                }), ((n_out / 128 + 3) / 4) * 128, 128);
+            }
+
+            for ([_]u32{ 5, 20 }) |rows| {
+                @memset(af[y_bat_off..], -9.0);
+                try gpu.dispatch(ctx, "mk_exl3_hoist_h128", &.{ arena, w_buf, scratch }, &@as(gpu.Exl3Params, .{
+                    .shared_suh_a = suh_off, .rows = rows, .row0 = 0, .x = 0, .xs = xs, .aux = 0, .k = k_in,
+                    .flags = gpu.exl3_flag_shared_a | gpu.exl3_flag_input_bf16,
+                }), ((@as(usize, rows) * (k_in / 128) + 3) / 4) * 128, 128);
+                const groups: usize = if (rows <= 8) tn else ((@as(usize, rows) + 15) / 16) * tn;
+                try gpu.dispatch(ctx, if (rows <= 8) m8_k else m16_k, &.{ w_buf, scratch }, &@as(gpu.Exl3Params, .{
+                    .shared_suh_a = w_off, .rows = rows, .y = raw_off, .aux = 0, .aux_s = tile_k_stride,
+                    .aux2_s = @intFromEnum(cfg.cb), .k = k_in, .n = n_out, .bits = cfg.bits,
+                }), groups * 128, 128);
+                try gpu.dispatch(ctx, "mk_exl3_dense_epilogue_h128", &.{ w_buf, scratch, arena }, &@as(gpu.Exl3Params, .{
+                    .shared_suh_b = svh_off, .rows = rows, .row0 = 0, .y = y_bat_off, .ys = ys, .aux = raw_off,
+                    .n = n_out, .flags = gpu.exl3_flag_round_bf16,
+                }), ((@as(usize, rows) * (n_out / 128) + 3) / 4) * 128, 128);
+                try ctx.finish();
+
+                if (rows <= 8) {
+                    for (0..rows) |ri| {
+                        try testing.expectEqualSlices(u32, au[y_ref_off + ri * ys ..][0..n_out], au[y_bat_off + ri * ys ..][0..n_out]);
+                    }
+                }
+                for (0..rows) |ri| {
+                    for (0..n_out) |ci| {
+                        var acc: f64 = 0;
+                        for (0..k_in) |ki| acc += @as(f64, af[ri * xs + ki]) * cpu_w[ki * n_out + ci];
+                        try close(acc, af[y_bat_off + ri * ys + ci], 2e-2);
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Grouped MoE EXL3 K=4 (gate/up, dec1_16_k4 vs grouped_mma_m8_k4) + K=6 (down, dec1_16_any vs grouped_mma_m8_any).
+    {
+        const hidden: u32 = 256;
+        const inter: u32 = 128;
+        const experts: u32 = 2;
+        const top_k: u32 = 2;
+        const rows: u32 = 5;
+        const gate_cap: f32 = 4.0;
+        const up_cap: f32 = 25.0;
+
+        const g_tk = hidden / 16;
+        const g_tn = inter / 16;
+        const d_tk = inter / 16;
+        const d_tn = hidden / 16;
+        const g_tr_words = g_tk * g_tn * exl3.tileWords(4);
+        const d_tr_words = d_tk * d_tn * exl3.tileWords(6);
+        const gu_e_bytes = g_tr_words * 2 + hidden * 2 + inter * 2;
+        const d_e_bytes = d_tr_words * 2 + inter * 2 + hidden * 2;
+
+        const shared_g_suh_off: usize = experts * 2 * gu_e_bytes + experts * d_e_bytes;
+        const shared_u_suh_off: usize = shared_g_suh_off + hidden * 2;
+        const shard_buf = try ctx.alloc((shared_u_suh_off + hidden * 2 + 3) / 4);
+        defer shard_buf.deinit();
+        const sb = shard_buf.structs(u8);
+
+        const g_descs_buf = try ctx.alloc((experts * @sizeOf(exl3.ExpertDesc)) / 4);
+        defer g_descs_buf.deinit();
+        const u_descs_buf = try ctx.alloc((experts * @sizeOf(exl3.ExpertDesc)) / 4);
+        defer u_descs_buf.deinit();
+        const d_descs_buf = try ctx.alloc((experts * @sizeOf(exl3.ExpertDesc)) / 4);
+        defer d_descs_buf.deinit();
+        const g_descs = g_descs_buf.structs(exl3.ExpertDesc)[0..experts];
+        const u_descs = u_descs_buf.structs(exl3.ExpertDesc)[0..experts];
+        const d_descs = d_descs_buf.structs(exl3.ExpertDesc)[0..experts];
+
+        for (0..hidden) |i| {
+            const hg: f16 = @floatCast((rand.float(f32) * 2.0 - 1.0) * 0.35);
+            const hu: f16 = @floatCast((rand.float(f32) * 2.0 - 1.0) * 0.45);
+            std.mem.writeInt(u16, sb[shared_g_suh_off + i * 2 ..][0..2], @bitCast(hg), .little);
+            std.mem.writeInt(u16, sb[shared_u_suh_off + i * 2 ..][0..2], @bitCast(hu), .little);
+        }
+
+        const cpu_gate = try a.alloc([]f64, experts);
+        const cpu_up = try a.alloc([]f64, experts);
+        const cpu_down = try a.alloc([]f64, experts);
+        const cpu_scr = try a.alloc(f64, @as(usize, hidden) * inter * 2);
+
+        var off: usize = 0;
+        for (0..experts) |e| {
+            inline for (.{
+                .{ .descs = g_descs, .shared_suh = shared_g_suh_off, .cpu_arr = cpu_gate },
+                .{ .descs = u_descs, .shared_suh = shared_u_suh_off, .cpu_arr = cpu_up },
+            }) |spec| {
+                const tr_off = off;
+                for (0..g_tr_words) |i| std.mem.writeInt(u16, sb[tr_off + i * 2 ..][0..2], rand.int(u16), .little);
+                off += g_tr_words * 2;
+                const suh_off = off;
+                @memcpy(sb[suh_off..][0 .. hidden * 2], sb[spec.shared_suh..][0 .. hidden * 2]);
+                off += hidden * 2;
+                const svh_off = off;
+                for (0..inter) |i| {
+                    const hv: f16 = @floatCast((rand.float(f32) * 2.0 - 1.0) * 0.25);
+                    std.mem.writeInt(u16, sb[svh_off + i * 2 ..][0..2], @bitCast(hv), .little);
+                }
+                off += inter * 2;
+                spec.descs[e] = .{
+                    .trellis_off = tr_off,
+                    .suh_off = suh_off,
+                    .svh_off = svh_off,
+                    .tile_k_stride = @intCast(g_tn * 4 * 32),
+                    .bits_and_cb = 4 | (@as(u32, @intFromEnum(exl3.Codebook.mcg)) << 16),
+                };
+                spec.cpu_arr[e] = try a.alloc(f64, @as(usize, hidden) * inter);
+                exl3.dequantize(4, .mcg, @alignCast(std.mem.bytesAsSlice(i16, sb[tr_off..][0 .. g_tr_words * 2])), g_tk, g_tn, @alignCast(std.mem.bytesAsSlice(f16, sb[suh_off..][0 .. hidden * 2])), @alignCast(std.mem.bytesAsSlice(f16, sb[svh_off..][0 .. inter * 2])), spec.cpu_arr[e], cpu_scr);
+            }
+
+            const tr_off = off;
+            for (0..d_tr_words) |i| std.mem.writeInt(u16, sb[tr_off + i * 2 ..][0..2], rand.int(u16), .little);
+            off += d_tr_words * 2;
+            const suh_off = off;
+            for (0..inter) |i| {
+                const hv: f16 = @floatCast((rand.float(f32) * 2.0 - 1.0) * 0.35);
+                std.mem.writeInt(u16, sb[suh_off + i * 2 ..][0..2], @bitCast(hv), .little);
+            }
+            off += inter * 2;
+            const svh_off = off;
+            for (0..hidden) |i| {
+                const hv: f16 = @floatCast((rand.float(f32) * 2.0 - 1.0) * 0.25);
+                std.mem.writeInt(u16, sb[svh_off + i * 2 ..][0..2], @bitCast(hv), .little);
+            }
+            off += hidden * 2;
+            d_descs[e] = .{
+                .trellis_off = tr_off,
+                .suh_off = suh_off,
+                .svh_off = svh_off,
+                .tile_k_stride = @intCast(d_tn * 6 * 32),
+                .bits_and_cb = 6 | (@as(u32, @intFromEnum(exl3.Codebook.inst3)) << 16),
+            };
+            cpu_down[e] = try a.alloc(f64, @as(usize, inter) * hidden);
+            exl3.dequantize(6, .inst3, @alignCast(std.mem.bytesAsSlice(i16, sb[tr_off..][0 .. d_tr_words * 2])), d_tk, d_tn, @alignCast(std.mem.bytesAsSlice(f16, sb[suh_off..][0 .. inter * 2])), @alignCast(std.mem.bytesAsSlice(f16, sb[svh_off..][0 .. hidden * 2])), cpu_down[e], cpu_scr);
+        }
+
+        const x_off: u32 = 0;
+        const r_off: u32 = rows * hidden;
+        const y_seq_off: u32 = r_off + rows * 2 * top_k;
+        const y_bat_off: u32 = y_seq_off + rows * hidden;
+        const arena_buf = try ctx.alloc(y_bat_off + rows * hidden);
+        defer arena_buf.deinit();
+        const af = arena_buf.floats();
+        const au = arena_buf.structs(u32);
+        for (0..rows) |ri| {
+            for (0..hidden) |ki| af[x_off + ri * hidden + ki] = fp8CpuRoundBf16(rand.floatNorm(f32) * 0.35);
+            af[r_off + ri * 2 * top_k + 0] = @floatFromInt(ri % experts);
+            af[r_off + ri * 2 * top_k + 1] = @floatFromInt((ri + 1) % experts);
+            af[r_off + ri * 2 * top_k + top_k + 0] = 0.625;
+            af[r_off + ri * 2 * top_k + top_k + 1] = 0.375;
+        }
+
+        const slots: u32 = rows * top_k;
+        const rot_b_half: u32 = @intCast(rows * hidden);
+        const raw_g: u32 = @intCast((((rows * hidden) + 63) / 64) * 64);
+        const raw_u: u32 = raw_g + slots * inter;
+        const scratch_buf = try ctx.alloc(raw_u + slots * inter);
+        defer scratch_buf.deinit();
+        const meta_buf = try ctx.alloc(16 + 4 * slots + 16);
+        defer meta_buf.deinit();
+
+        for (0..rows) |ri_usize| {
+            const ri: u32 = @intCast(ri_usize);
+            const rot_b_1: u32 = hidden;
+            const rg1: u32 = @intCast(((hidden + 63) / 64) * 64);
+            const ru1: u32 = rg1 + top_k * inter;
+            try gpu.dispatch(ctx, "mk_exl3_hoist_h128", &.{ arena_buf, shard_buf, scratch_buf }, &@as(gpu.Exl3Params, .{
+                .shared_suh_a = shared_g_suh_off, .shared_suh_b = shared_u_suh_off, .rows = 1, .row0 = ri, .x = x_off, .xs = hidden,
+                .aux = 0, .aux2 = rot_b_1, .k = hidden,
+                .flags = gpu.exl3_flag_round_bf16 | gpu.exl3_flag_input_bf16 | gpu.exl3_flag_shared_a | gpu.exl3_flag_shared_b,
+            }), ((hidden / 128 + 3) / 4) * 128, 128);
+            try gpu.dispatch(ctx, "mk_exl3_dec1_16_k4", &.{ arena_buf, shard_buf, g_descs_buf, u_descs_buf, scratch_buf }, &@as(gpu.Exl3Params, .{
+                .rows = 1, .row0 = ri, .routes = r_off, .rs = 2 * top_k, .y = rg1, .ys = ru1, .aux = 0, .aux2 = rot_b_1,
+                .k = hidden, .n = inter, .experts = experts, .top_k = top_k,
+                .flags = gpu.exl3_flag_shared_a | gpu.exl3_flag_shared_b | gpu.exl3_flag_dual_proj,
+            }), 2 * top_k * (inter / 16) * 128, 128);
+            try gpu.dispatch(ctx, "mk_exl3_swiglu_rot", &.{ arena_buf, shard_buf, g_descs_buf, u_descs_buf, d_descs_buf, scratch_buf }, &@as(gpu.Exl3Params, .{
+                .rows = 1, .row0 = ri, .routes = r_off, .rs = 2 * top_k, .y = 0, .ys = top_k * inter, .aux = rg1, .aux2 = ru1,
+                .n = inter, .experts = experts, .top_k = top_k,
+                .flags = gpu.exl3_flag_round_bf16 | gpu.exl3_flag_fuse_down_rot, .gate_cap = gate_cap, .up_cap = up_cap,
+            }), ((top_k * (inter / 128) + 3) / 4) * 128, 128);
+            const rd1: u32 = @intCast((((top_k * inter + 1) / 2 + 63) / 64) * 64);
+            try gpu.dispatch(ctx, "mk_exl3_dec1_16_any", &.{ arena_buf, shard_buf, d_descs_buf, d_descs_buf, scratch_buf }, &@as(gpu.Exl3Params, .{
+                .rows = 1, .row0 = ri, .routes = r_off, .rs = 2 * top_k, .y = rd1, .aux = 0,
+                .k = inter, .n = hidden, .experts = experts, .top_k = top_k,
+            }), top_k * (hidden / 16) * 128, 128);
+            try gpu.dispatch(ctx, "mk_exl3_down_combine", &.{ arena_buf, shard_buf, d_descs_buf, scratch_buf }, &@as(gpu.Exl3Params, .{
+                .rows = 1, .row0 = ri, .routes = r_off, .rs = 2 * top_k, .y = y_seq_off, .ys = hidden, .aux = rd1,
+                .n = hidden, .experts = experts, .top_k = top_k, .flags = gpu.exl3_flag_round_bf16,
+            }), ((hidden / 128 + 3) / 4) * 128, 128);
+        }
+
+        try gpu.dispatch(ctx, "mk_exl3_hoist_h128", &.{ arena_buf, shard_buf, scratch_buf }, &@as(gpu.Exl3Params, .{
+            .shared_suh_a = shared_g_suh_off, .shared_suh_b = shared_u_suh_off, .rows = rows, .x = x_off, .xs = hidden,
+            .aux = 0, .aux2 = rot_b_half, .k = hidden,
+            .flags = gpu.exl3_flag_round_bf16 | gpu.exl3_flag_input_bf16 | gpu.exl3_flag_shared_a | gpu.exl3_flag_shared_b,
+        }), ((rows * (hidden / 128) + 3) / 4) * 128, 128);
+        try gpu.dispatch(ctx, "mk_exl3_build_groups", &.{ arena_buf, meta_buf }, &@as(gpu.Exl3Params, .{
+            .rows = rows, .routes = r_off, .rs = 2 * top_k, .aux = inter / 16, .aux2 = hidden / 16, .experts = experts, .top_k = top_k,
+        }), 128, 128);
+        try gpu.dispatchIndirect(ctx, "mk_exl3_grouped_mma_m8_k4", &.{ shard_buf, g_descs_buf, u_descs_buf, scratch_buf, meta_buf }, &@as(gpu.Exl3Params, .{
+            .rows = rows, .routes = r_off, .rs = 2 * top_k, .y = raw_g, .ys = raw_u, .aux = 0, .aux2 = rot_b_half,
+            .k = hidden, .n = inter, .experts = experts, .top_k = top_k,
+            .flags = gpu.exl3_flag_shared_a | gpu.exl3_flag_shared_b | gpu.exl3_flag_dual_proj, .num_active = slots,
+        }), meta_buf, 16, 128);
+        try gpu.dispatch(ctx, "mk_exl3_swiglu_rot", &.{ arena_buf, shard_buf, g_descs_buf, u_descs_buf, d_descs_buf, scratch_buf }, &@as(gpu.Exl3Params, .{
+            .rows = rows, .routes = r_off, .rs = 2 * top_k, .y = 0, .ys = top_k * inter, .aux = raw_g, .aux2 = raw_u,
+            .n = inter, .experts = experts, .top_k = top_k,
+            .flags = gpu.exl3_flag_round_bf16 | gpu.exl3_flag_fuse_down_rot, .gate_cap = gate_cap, .up_cap = up_cap,
+        }), ((slots * (inter / 128) + 3) / 4) * 128, 128);
+        const raw_d: u32 = @intCast((((slots * inter + 1) / 2 + 63) / 64) * 64);
+        try gpu.dispatchIndirect(ctx, "mk_exl3_grouped_mma_m8_any", &.{ shard_buf, d_descs_buf, d_descs_buf, scratch_buf, meta_buf }, &@as(gpu.Exl3Params, .{
+            .rows = rows, .routes = r_off, .rs = 2 * top_k, .y = raw_d, .aux = 0,
+            .k = inter, .n = hidden, .experts = experts, .top_k = top_k, .num_active = slots,
+        }), meta_buf, 32, 128);
+        try gpu.dispatch(ctx, "mk_exl3_down_combine", &.{ arena_buf, shard_buf, d_descs_buf, scratch_buf }, &@as(gpu.Exl3Params, .{
+            .rows = rows, .routes = r_off, .rs = 2 * top_k, .y = y_bat_off, .ys = hidden, .aux = raw_d,
+            .n = hidden, .experts = experts, .top_k = top_k, .flags = gpu.exl3_flag_round_bf16,
+        }), ((rows * (hidden / 128) + 3) / 4) * 128, 128);
+        try ctx.finish();
+
+        try testing.expectEqualSlices(u32, au[y_seq_off .. y_seq_off + rows * hidden], au[y_bat_off .. y_bat_off + rows * hidden]);
+
+        for (0..rows) |ri| {
+            var cpu_out: [hidden]f64 = @splat(0);
+            for (0..top_k) |slot| {
+                const e: usize = @intFromFloat(af[r_off + ri * 2 * top_k + slot]);
+                const gamma = af[r_off + ri * 2 * top_k + top_k + slot];
+                var h_vec: [inter]f32 = @splat(0);
+                for (0..inter) |ji| {
+                    var gd: f64 = 0;
+                    var ud: f64 = 0;
+                    for (0..hidden) |ki| {
+                        const xv = @as(f64, af[x_off + ri * hidden + ki]);
+                        gd += xv * cpu_gate[e][ki * inter + ji];
+                        ud += xv * cpu_up[e][ki * inter + ji];
+                    }
+                    const gr = fp8CpuRoundBf16(@floatCast(gd));
+                    const ur = fp8CpuRoundBf16(@floatCast(ud));
+                    const sg = std.math.tanh(gr / gate_cap) * gate_cap / (1.0 + @exp(-gr));
+                    const su = std.math.tanh(ur / up_cap) * up_cap;
+                    h_vec[ji] = fp8CpuRoundBf16(sg * su);
+                }
+                for (0..hidden) |hi| {
+                    var dd: f64 = 0;
+                    for (0..inter) |ji| dd += @as(f64, h_vec[ji]) * cpu_down[e][ji * hidden + hi];
+                    const dr = fp8CpuRoundBf16(@floatCast(dd));
+                    cpu_out[hi] += @as(f64, gamma) * @as(f64, dr);
+                }
+            }
+            for (0..hidden) |hi| {
+                const want = fp8CpuRoundBf16(@floatCast(cpu_out[hi]));
+                try close(want, af[y_bat_off + ri * hidden + hi], 2e-2);
+            }
+        }
+    }
+}
+
+test "MLX SwitchMLP affine 4-bit and 8-bit MoE kernels match CPU reference and rows=1 parity" {
+    var arena_alloc = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_alloc.deinit();
+    const a = arena_alloc.allocator();
+    const ctx = try gpu.open();
+    defer ctx.deinit();
+    var prng = rng(0x5A17_C4A8);
+    const rand = prng.random();
+
+    const experts: u32 = 4;
+    const top_k: u32 = 2;
+    const rows: u32 = 5;
+    const k_in: u32 = 128;
+    const inter: u32 = 64;
+    const gate_cap: f32 = 4.0;
+    const up_cap: f32 = 25.0;
+
+    for ([_]struct { bits: u32, group_size: u32, sb_dtype: u32, round_bf16: bool, tol: f64 }{
+        .{ .bits = 4, .group_size = 64, .sb_dtype = 2, .round_bf16 = true, .tol = 1e-2 }, // bf16 scales/biases, bf16 rounded
+        .{ .bits = 8, .group_size = 32, .sb_dtype = 1, .round_bf16 = false, .tol = 2e-3 }, // f16 scales/biases, fp32 (up~O(1000) partial sums)
+    }) |cfg| {
+        const k_groups_gu = k_in / cfg.group_size;
+        const k_groups_d = inter / cfg.group_size;
+        const elem_bytes_sb: usize = if (cfg.sb_dtype == 0) 4 else 2;
+
+        const w_gu_bytes = @as(usize, experts) * inter * ((k_in * cfg.bits) / 8);
+        const s_gu_bytes = @as(usize, experts) * inter * k_groups_gu * elem_bytes_sb;
+        const w_d_bytes = @as(usize, experts) * k_in * ((inter * cfg.bits) / 8);
+        const s_d_bytes = @as(usize, experts) * k_in * k_groups_d * elem_bytes_sb;
+
+        // Place weights, scales, biases inside one shared Metal buffer at arbitrary non-zero aligned offsets.
+        const g_w_off: usize = 8;
+        const g_s_off: usize = g_w_off + w_gu_bytes;
+        const g_b_off: usize = g_s_off + s_gu_bytes;
+        const u_w_off: usize = g_b_off + s_gu_bytes + 4;
+        const u_s_off: usize = u_w_off + w_gu_bytes;
+        const u_b_off: usize = u_s_off + s_gu_bytes;
+        const d_w_off: usize = u_b_off + s_gu_bytes + 8;
+        const d_s_off: usize = d_w_off + w_d_bytes;
+        const d_b_off: usize = d_s_off + s_d_bytes;
+        const w_buf = try ctx.alloc((d_b_off + s_d_bytes + 3) / 4);
+        defer w_buf.deinit();
+        const wb = w_buf.structs(u8);
+
+        for ([_]struct { w_o: usize, s_o: usize, b_o: usize, w_b: usize, s_b: usize }{
+            .{ .w_o = g_w_off, .s_o = g_s_off, .b_o = g_b_off, .w_b = w_gu_bytes, .s_b = s_gu_bytes },
+            .{ .w_o = u_w_off, .s_o = u_s_off, .b_o = u_b_off, .w_b = w_gu_bytes, .s_b = s_gu_bytes },
+            .{ .w_o = d_w_off, .s_o = d_s_off, .b_o = d_b_off, .w_b = w_d_bytes, .s_b = s_d_bytes },
+        }) |mat| {
+            for (0..mat.w_b) |i| wb[mat.w_o + i] = rand.int(u8);
+            const n_sb = mat.s_b / elem_bytes_sb;
+            for (0..n_sb) |i| {
+                const sc: f32 = 0.03 + 0.04 * rand.float(f32);
+                const bi: f32 = (rand.float(f32) * 2.0 - 1.0) * 0.05;
+                if (cfg.sb_dtype == 2) {
+                    const bfh_s: u16 = @truncate(@as(u32, @bitCast(fp8CpuRoundBf16(sc))) >> 16);
+                    const bfh_b: u16 = @truncate(@as(u32, @bitCast(fp8CpuRoundBf16(bi))) >> 16);
+                    std.mem.writeInt(u16, wb[mat.s_o + i * 2 ..][0..2], bfh_s, .little);
+                    std.mem.writeInt(u16, wb[mat.b_o + i * 2 ..][0..2], bfh_b, .little);
+                } else {
+                    const h_s: f16 = @floatCast(sc);
+                    const h_b: f16 = @floatCast(bi);
+                    std.mem.writeInt(u16, wb[mat.s_o + i * 2 ..][0..2], @bitCast(h_s), .little);
+                    std.mem.writeInt(u16, wb[mat.b_o + i * 2 ..][0..2], @bitCast(h_b), .little);
+                }
+            }
+        }
+
+        const x_off: u32 = 0;
+        const r_off: u32 = rows * k_in;
+        const up_seq_off: u32 = r_off + rows * 2 * top_k;
+        const y_seq_off: u32 = up_seq_off + rows * top_k * inter;
+        const up_bat_off: u32 = y_seq_off + rows * k_in;
+        const y_bat_off: u32 = up_bat_off + rows * top_k * inter;
+        const arena_buf = try ctx.alloc(y_bat_off + rows * k_in);
+        defer arena_buf.deinit();
+        const af = arena_buf.floats();
+        const au = arena_buf.structs(u32);
+        for (0..rows) |ri| {
+            for (0..k_in) |ki| af[x_off + ri * k_in + ki] = fp8CpuRoundBf16(rand.floatNorm(f32) * 0.4);
+            af[r_off + ri * 2 * top_k + 0] = @floatFromInt(ri % experts);
+            af[r_off + ri * 2 * top_k + 1] = if (ri == 2) @floatFromInt(experts) else @floatFromInt((ri + 3) % experts);
+            af[r_off + ri * 2 * top_k + top_k + 0] = 0.7;
+            af[r_off + ri * 2 * top_k + top_k + 1] = 0.3;
+        }
+
+        const flags: u32 = if (cfg.round_bf16) (gpu.mlx_moe_flag_round_bf16 | gpu.mlx_moe_flag_input_bf16) else 0;
+
+        // 1. Sequential rows=1 reference
+        for (0..rows) |ri_usize| {
+            const ri: u32 = @intCast(ri_usize);
+            const gu_simds: usize = top_k * inter;
+            try gpu.dispatch(ctx, "mk_mlx_expert_gate_up_swiglu", &.{ arena_buf, w_buf, w_buf, w_buf, w_buf, w_buf, w_buf }, &@as(gpu.MlxMoeParams, .{
+                .w0 = g_w_off, .s0 = g_s_off, .b0 = g_b_off,
+                .w1 = u_w_off, .s1 = u_s_off, .b1 = u_b_off,
+                .rows = 1, .row0 = ri, .x = x_off, .xs = k_in, .routes = r_off, .rs = 2 * top_k,
+                .y = up_seq_off, .ys = top_k * inter, .k = k_in, .n = inter, .experts = experts, .top_k = top_k,
+                .bits0 = cfg.bits, .bits1 = cfg.bits, .group = cfg.group_size, .flags = flags,
+                .sdtype0 = cfg.sb_dtype, .bdtype0 = cfg.sb_dtype, .sdtype1 = cfg.sb_dtype, .bdtype1 = cfg.sb_dtype,
+                .gate_cap = gate_cap, .up_cap = up_cap,
+            }), ((gu_simds + 3) / 4) * 128, 128);
+            const d_simds: usize = k_in;
+            try gpu.dispatch(ctx, "mk_mlx_expert_down_combine", &.{ arena_buf, w_buf, w_buf, w_buf }, &@as(gpu.MlxMoeParams, .{
+                .w0 = d_w_off, .s0 = d_s_off, .b0 = d_b_off,
+                .rows = 1, .row0 = ri, .x = up_seq_off, .xs = top_k * inter, .routes = r_off, .rs = 2 * top_k,
+                .y = y_seq_off, .ys = k_in, .k = inter, .n = k_in, .experts = experts, .top_k = top_k,
+                .bits0 = cfg.bits, .group = cfg.group_size, .flags = flags,
+                .sdtype0 = cfg.sb_dtype, .bdtype0 = cfg.sb_dtype,
+            }), ((d_simds + 3) / 4) * 128, 128);
+        }
+
+        // 2. Batched rows=5
+        const gu_bat_simds: usize = @as(usize, rows) * top_k * inter;
+        try gpu.dispatch(ctx, "mk_mlx_expert_gate_up_swiglu", &.{ arena_buf, w_buf, w_buf, w_buf, w_buf, w_buf, w_buf }, &@as(gpu.MlxMoeParams, .{
+            .w0 = g_w_off, .s0 = g_s_off, .b0 = g_b_off,
+            .w1 = u_w_off, .s1 = u_s_off, .b1 = u_b_off,
+            .rows = rows, .row0 = 0, .x = x_off, .xs = k_in, .routes = r_off, .rs = 2 * top_k,
+            .y = up_bat_off, .ys = top_k * inter, .k = k_in, .n = inter, .experts = experts, .top_k = top_k,
+            .bits0 = cfg.bits, .bits1 = cfg.bits, .group = cfg.group_size, .flags = flags,
+            .sdtype0 = cfg.sb_dtype, .bdtype0 = cfg.sb_dtype, .sdtype1 = cfg.sb_dtype, .bdtype1 = cfg.sb_dtype,
+            .gate_cap = gate_cap, .up_cap = up_cap,
+        }), ((gu_bat_simds + 3) / 4) * 128, 128);
+        const d_bat_simds: usize = @as(usize, rows) * k_in;
+        try gpu.dispatch(ctx, "mk_mlx_expert_down_combine", &.{ arena_buf, w_buf, w_buf, w_buf }, &@as(gpu.MlxMoeParams, .{
+            .w0 = d_w_off, .s0 = d_s_off, .b0 = d_b_off,
+            .rows = rows, .row0 = 0, .x = up_bat_off, .xs = top_k * inter, .routes = r_off, .rs = 2 * top_k,
+            .y = y_bat_off, .ys = k_in, .k = inter, .n = k_in, .experts = experts, .top_k = top_k,
+            .bits0 = cfg.bits, .group = cfg.group_size, .flags = flags,
+            .sdtype0 = cfg.sb_dtype, .bdtype0 = cfg.sb_dtype,
+        }), ((d_bat_simds + 3) / 4) * 128, 128);
+        try ctx.finish();
+
+        // 0-ULP bit identity between sequential rows=1 and batched rows=5!
+        try testing.expectEqualSlices(u32, au[up_seq_off .. up_seq_off + rows * top_k * inter], au[up_bat_off .. up_bat_off + rows * top_k * inter]);
+        try testing.expectEqualSlices(u32, au[y_seq_off .. y_seq_off + rows * k_in], au[y_bat_off .. y_bat_off + rows * k_in]);
+
+        // Verify against CPU dequantize reference
+        const H = struct {
+            fn loadSb(raw: []const u8, off: usize, dtype: u32, idx: usize) f64 {
+                if (dtype == 2) {
+                    const bits: u16 = std.mem.readInt(u16, raw[off + idx * 2 ..][0..2], .little);
+                    const f: f32 = @bitCast(@as(u32, bits) << 16);
+                    return @floatCast(f);
+                } else if (dtype == 1) {
+                    const bits: u16 = std.mem.readInt(u16, raw[off + idx * 2 ..][0..2], .little);
+                    const h: f16 = @bitCast(bits);
+                    return @floatCast(h);
+                }
+                unreachable;
+            }
+            fn dotRef(raw: []const u8, w_o: usize, s_o: usize, b_o: usize, dtype: u32, bits: u32, group: u32, row_idx: usize, xv: []const f32) f64 {
+                const k = xv.len;
+                const k_groups = k / group;
+                const row_bytes = (k * bits) / 8;
+                var acc: f64 = 0;
+                for (0..k_groups) |g| {
+                    const sc = loadSb(raw, s_o, dtype, row_idx * k_groups + g);
+                    const bi = loadSb(raw, b_o, dtype, row_idx * k_groups + g);
+                    for (0..group) |o| {
+                        const ki = g * group + o;
+                        const q: f64 = @floatFromInt(if (bits == 8)
+                            raw[w_o + row_idx * row_bytes + ki]
+                        else if ((ki & 1) == 0)
+                            (raw[w_o + row_idx * row_bytes + ki / 2] & 0x0F)
+                        else
+                            (raw[w_o + row_idx * row_bytes + ki / 2] >> 4));
+                        acc += (q * sc + bi) * @as(f64, xv[ki]);
+                    }
+                }
+                return acc;
+            }
+        };
+
+        for (0..rows) |ri| {
+            var cpu_out = try a.alloc(f64, k_in);
+            @memset(cpu_out, 0);
+            for (0..top_k) |slot| {
+                const e: usize = @intFromFloat(af[r_off + ri * 2 * top_k + slot]);
+                if (e >= experts) {
+                    for (0..inter) |ji| try close(0.0, af[up_bat_off + (ri * top_k + slot) * inter + ji], 1e-6);
+                    continue;
+                }
+                const gamma = af[r_off + ri * 2 * top_k + top_k + slot];
+                const up_vec = try a.alloc(f32, inter);
+                for (0..inter) |ji| {
+                    const gd = H.dotRef(wb, g_w_off, g_s_off, g_b_off, cfg.sb_dtype, cfg.bits, cfg.group_size, e * inter + ji, af[x_off + ri * k_in ..][0..k_in]);
+                    const ud = H.dotRef(wb, u_w_off, u_s_off, u_b_off, cfg.sb_dtype, cfg.bits, cfg.group_size, e * inter + ji, af[x_off + ri * k_in ..][0..k_in]);
+                    const g_val: f32 = if (cfg.round_bf16) fp8CpuRoundBf16(@floatCast(gd)) else @floatCast(gd);
+                    const u_val: f32 = if (cfg.round_bf16) fp8CpuRoundBf16(@floatCast(ud)) else @floatCast(ud);
+                    const sg = std.math.tanh(g_val / gate_cap) * gate_cap / (1.0 + @exp(-g_val));
+                    const su = std.math.tanh(u_val / up_cap) * up_cap;
+                    const act: f32 = if (cfg.round_bf16) fp8CpuRoundBf16(sg * su) else (sg * su);
+                    up_vec[ji] = act;
+                    try close(act, af[up_bat_off + (ri * top_k + slot) * inter + ji], cfg.tol);
+                }
+                for (0..k_in) |hi| {
+                    const dd = H.dotRef(wb, d_w_off, d_s_off, d_b_off, cfg.sb_dtype, cfg.bits, cfg.group_size, e * k_in + hi, up_vec);
+                    const dr: f32 = if (cfg.round_bf16) fp8CpuRoundBf16(@floatCast(dd)) else @floatCast(dd);
+                    cpu_out[hi] += @as(f64, gamma) * @as(f64, dr);
+                }
+            }
+            for (0..k_in) |hi| {
+                const want: f32 = if (cfg.round_bf16) fp8CpuRoundBf16(@floatCast(cpu_out[hi])) else @floatCast(cpu_out[hi]);
+                try close(want, af[y_bat_off + ri * k_in + hi], cfg.tol);
+            }
+        }
+    }
+}

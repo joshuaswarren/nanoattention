@@ -238,7 +238,7 @@ pub const Store = struct {
             trellis.tensor.shape[2] == 0 or trellis.tensor.shape[2] % 16 != 0 or trellis.tensor.offset % 4 != 0)
             return error.InvalidExl3Trellis;
         const bits: u16 = std.math.cast(u16, trellis.tensor.shape[2] / 16) orelse return error.UnsupportedExl3Bits;
-        if (bits != 2 and bits != 3) return error.UnsupportedExl3Bits;
+        if (bits == 0 or bits > 8) return error.UnsupportedExl3Bits;
         if (suh.tensor.dtype != .f16 or !std.mem.eql(usize, suh.tensor.shape, &.{k_in}) or suh.tensor.offset % 2 != 0)
             return error.InvalidExl3Scale;
         if (svh.tensor.dtype != .f16 or !std.mem.eql(usize, svh.tensor.shape, &.{n_out}) or svh.tensor.offset % 2 != 0)
@@ -325,13 +325,14 @@ pub const Store = struct {
             if (!std.mem.eql(usize, shape, w.tensor.shape)) return error.WeightShapeMismatch;
             return w;
         }
-        if (self.group_size == 0 or shape.len < 2 or shape.len != w.tensor.shape.len or !std.mem.endsWith(u8, name, ".weight")) return error.InvalidQuantizedWeight;
+        if (self.group_size == 0 or shape.len < 2 or shape.len != w.tensor.shape.len or !std.mem.endsWith(u8, name, ".weight") or
+            (w.tensor.dtype != .u8 and w.tensor.dtype != .u32)) return error.InvalidQuantizedWeight;
         const last = shape.len - 1;
         if (!std.mem.eql(usize, shape[0..last], w.tensor.shape[0..last])) return error.WeightShapeMismatch;
         const row_bytes = w.tensor.shape[last] * @as(usize, if (w.tensor.dtype == .u8) 1 else 4);
         const bits = row_bytes * 8 / shape[last];
         if ((bits != 4 and bits != 8) or row_bytes * 8 != shape[last] * bits or shape[last] % self.group_size != 0) return error.InvalidQuantizedWeight;
-        var buf: [256]u8 = undefined;
+        var buf: [512]u8 = undefined;
         const prefix = name[0 .. name.len - ".weight".len];
         const scales = (try self.find(try std.fmt.bufPrint(&buf, "{s}.scales", .{prefix}))) orelse return error.MissingQuantizationScales;
         const biases = (try self.find(try std.fmt.bufPrint(&buf, "{s}.biases", .{prefix}))) orelse return error.MissingQuantizationBiases;
@@ -447,11 +448,14 @@ test "EXL3 dense Store.get binds trellis, suh, svh, and codebooks and validates 
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    // k_in = 128 (tk=8), n_out = 128 (tn=8): 2-bit trellis [8,8,32], 3-bit trellis [8,8,48].
+    // k_in = 128 (tk=8), n_out = 128 (tn=8): 2-bit [8,8,32], 3-bit [8,8,48], 4-bit [8,8,64], 6-bit [8,8,96], invalid 9-bit [8,8,144].
     const k_in: usize = 128;
     const n_out: usize = 128;
     const tr2_bytes = 8 * 8 * 32 * 2;
     const tr3_bytes = 8 * 8 * 48 * 2;
+    const tr4_bytes = 8 * 8 * 64 * 2;
+    const tr6_bytes = 8 * 8 * 96 * 2;
+    const tr9_bytes = 8 * 8 * 144 * 2;
     const suh_bytes = k_in * 2;
     const svh_bytes = n_out * 2;
     const off0: usize = 0;
@@ -461,19 +465,50 @@ test "EXL3 dense Store.get binds trellis, suh, svh, and codebooks and validates 
     const off4: usize = off3 + tr3_bytes;
     const off5: usize = off4 + suh_bytes;
     const off6: usize = off5 + svh_bytes;
-    const off7: usize = off6 + 1;
-    const total_data: usize = off7 + 1;
+    const off7: usize = off6 + tr4_bytes;
+    const off8: usize = off7 + suh_bytes;
+    const off9: usize = off8 + svh_bytes;
+    const off10: usize = off9 + tr6_bytes;
+    const off11: usize = off10 + suh_bytes;
+    const off12: usize = off11 + svh_bytes;
+    const off13: usize = off12 + tr9_bytes;
+    const off14: usize = off13 + suh_bytes;
+    const off15: usize = off14 + svh_bytes;
+    const off16: usize = off15 + 1;
+    const off17: usize = off16 + 1;
+    const total_data: usize = off17 + 1;
 
-    const header_raw = try std.fmt.allocPrint(a,
+    const hdr_part1 = try std.fmt.allocPrint(a,
         \\{{"m2.trellis":{{"dtype":"I16","shape":[8,8,32],"data_offsets":[{d},{d}]}},
         \\"m2.suh":{{"dtype":"F16","shape":[128],"data_offsets":[{d},{d}]}},
         \\"m2.svh":{{"dtype":"F16","shape":[128],"data_offsets":[{d},{d}]}},
         \\"m3.trellis":{{"dtype":"I16","shape":[8,8,48],"data_offsets":[{d},{d}]}},
         \\"m3.suh":{{"dtype":"F16","shape":[128],"data_offsets":[{d},{d}]}},
         \\"m3.svh":{{"dtype":"F16","shape":[128],"data_offsets":[{d},{d}]}},
+        \\"m4.trellis":{{"dtype":"I16","shape":[8,8,64],"data_offsets":[{d},{d}]}},
+        \\"m4.suh":{{"dtype":"F16","shape":[128],"data_offsets":[{d},{d}]}},
+        \\"m4.svh":{{"dtype":"F16","shape":[128],"data_offsets":[{d},{d}]}},
+    , .{
+        off0, off1, off1, off2, off2, off3,
+        off3, off4, off4, off5, off5, off6,
+        off6, off7, off7, off8, off8, off9,
+    });
+    const hdr_part2 = try std.fmt.allocPrint(a,
+        \\"m6.trellis":{{"dtype":"I16","shape":[8,8,96],"data_offsets":[{d},{d}]}},
+        \\"m6.suh":{{"dtype":"F16","shape":[128],"data_offsets":[{d},{d}]}},
+        \\"m6.svh":{{"dtype":"F16","shape":[128],"data_offsets":[{d},{d}]}},
+        \\"m9.trellis":{{"dtype":"I16","shape":[8,8,144],"data_offsets":[{d},{d}]}},
+        \\"m9.suh":{{"dtype":"F16","shape":[128],"data_offsets":[{d},{d}]}},
+        \\"m9.svh":{{"dtype":"F16","shape":[128],"data_offsets":[{d},{d}]}},
         \\"m2.mul1":{{"dtype":"U8","shape":[1],"data_offsets":[{d},{d}]}},
-        \\"m3.inst3":{{"dtype":"U8","shape":[1],"data_offsets":[{d},{d}]}}}}
-    , .{ off0, off1, off1, off2, off2, off3, off3, off4, off4, off5, off5, off6, off6, off7, off7, total_data });
+        \\"m3.inst3":{{"dtype":"U8","shape":[1],"data_offsets":[{d},{d}]}},
+        \\"m6.inst3":{{"dtype":"U8","shape":[1],"data_offsets":[{d},{d}]}}}}
+    , .{
+        off9,  off10, off10, off11, off11, off12,
+        off12, off13, off13, off14, off14, off15,
+        off15, off16, off16, off17, off17, total_data,
+    });
+    const header_raw = try std.mem.concat(a, u8, &.{ hdr_part1, hdr_part2 });
     const hdr_padded_len = ((header_raw.len + 7) / 8) * 8;
     const header_json = try a.alloc(u8, hdr_padded_len);
     @memcpy(header_json[0..header_raw.len], header_raw);
@@ -517,6 +552,19 @@ test "EXL3 dense Store.get binds trellis, suh, svh, and codebooks and validates 
     try std.testing.expectEqual(@as(u16, 3), w3.exl3.?.bits);
     try std.testing.expectEqual(@as(u16, 0), w3.exl3.?.codebook);
 
+    const w4 = try store.get("m4.weight", &.{ n_out, k_in });
+    try std.testing.expect(w4.exl3 != null);
+    try std.testing.expectEqual(@as(u16, 4), w4.exl3.?.bits);
+    try std.testing.expectEqual(@as(u16, 1), w4.exl3.?.codebook);
+    try std.testing.expectEqual(@as(u32, 8 * 128), w4.exl3.?.tile_k_stride);
+
+    const w6 = try store.get("m6.weight", &.{ n_out, k_in });
+    try std.testing.expect(w6.exl3 != null);
+    try std.testing.expectEqual(@as(u16, 6), w6.exl3.?.bits);
+    try std.testing.expectEqual(@as(u16, 0), w6.exl3.?.codebook);
+    try std.testing.expectEqual(@as(u32, 8 * 192), w6.exl3.?.tile_k_stride);
+
+    try std.testing.expectError(error.UnsupportedExl3Bits, store.get("m9.weight", &.{ n_out, k_in }));
     try std.testing.expectError(error.InvalidExl3Trellis, store.get("m2.weight", &.{ n_out * 2, k_in }));
     try std.testing.expectError(error.MissingWeight, store.get("m2.weight", &.{ 64, 128 }));
 }

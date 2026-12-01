@@ -69,6 +69,10 @@ pub const PackedProjection = struct {
     denominator: ?WeightId = null,
     /// Non-null when routed experts for this physical layer use EXL3 storage.
     exl3_layer: ?u32 = null,
+    /// Non-null when routed experts use MLX SwitchMLP / affine 3D `[experts, out, in]` storage.
+    mlx_gate: ?WeightId = null,
+    mlx_up: ?WeightId = null,
+    mlx_down: ?WeightId = null,
 };
 
 pub const Weight = struct {
@@ -442,12 +446,12 @@ pub const Program = struct {
                 try self.checkExpertViews(e.x, e.routes, e.out, e.experts, e.top_k);
                 if (e.out.width % e.top_k != 0 or !std.math.isFinite(e.gate_cap) or
                     !std.math.isFinite(e.up_cap) or !(e.gate_cap > 0) or !(e.up_cap > 0)) return error.ShapeMismatch;
-                try self.checkPackedProjection(e.bank, e.experts, 2 * @as(usize, e.out.width / e.top_k), e.x.width);
+                try self.checkPackedProjection(e.bank, e.experts, 2 * @as(usize, e.out.width / e.top_k), e.x.width, false);
             },
             .expert_down => |e| {
                 try self.checkExpertViews(e.x, e.routes, e.out, e.experts, e.top_k);
                 if (e.x.width % e.top_k != 0) return error.ShapeMismatch;
-                try self.checkPackedProjection(e.bank, e.experts, e.out.width, e.x.width / e.top_k);
+                try self.checkPackedProjection(e.bank, e.experts, e.out.width, e.x.width / e.top_k, true);
             },
             .select_halves => |s| {
                 try self.checkView(s.x, .scratch);
@@ -506,7 +510,24 @@ pub const Program = struct {
         if (w.raw_dtype != dtype or !std.mem.eql(usize, w.shape, shape)) return error.InvalidPackedProjection;
     }
 
-    fn checkPackedProjection(self: Program, bank: PackedProjection, experts: u32, n: usize, k: u32) !void {
+    fn checkPackedProjection(self: Program, bank: PackedProjection, experts: u32, n: usize, k: u32, is_down: bool) !void {
+        if (bank.mlx_gate != null or bank.mlx_up != null or bank.mlx_down != null) {
+            if (experts == 0 or bank.exl3_layer != null or bank.amax != null or bank.denominator != null)
+                return error.InvalidPackedProjection;
+            if (is_down) {
+                if (bank.mlx_gate != null or bank.mlx_up != null) return error.InvalidPackedProjection;
+                const d = try self.weight(bank.mlx_down orelse return error.InvalidPackedProjection);
+                if (d.raw_dtype != null or !std.mem.eql(usize, d.shape, &.{ experts, n, k })) return error.InvalidPackedProjection;
+            } else {
+                if (bank.mlx_down != null or n % 2 != 0) return error.InvalidPackedProjection;
+                const g = try self.weight(bank.mlx_gate orelse return error.InvalidPackedProjection);
+                const u = try self.weight(bank.mlx_up orelse return error.InvalidPackedProjection);
+                if (g.raw_dtype != null or u.raw_dtype != null or
+                    !std.mem.eql(usize, g.shape, &.{ experts, n / 2, k }) or
+                    !std.mem.eql(usize, u.shape, &.{ experts, n / 2, k })) return error.InvalidPackedProjection;
+            }
+            return;
+        }
         if (bank.exl3_layer != null) {
             if (experts == 0 or k % 128 != 0 or n % 128 != 0 or bank.amax != null or bank.denominator != null)
                 return error.InvalidPackedProjection;
