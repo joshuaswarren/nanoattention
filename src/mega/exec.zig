@@ -168,6 +168,9 @@ pub const Engine = struct {
     /// Launch schedule from the fusion knobs; one step per op for the reference.
     steps: []plan.Step,
     independent_launches: ?[]bool = null,
+    /// Un-trimmed decode schedule for T == 1 when head_trim splits prefill steps.
+    decode_steps: ?[]plan.Step = null,
+    decode_independent: ?[]bool = null,
     /// Kept only across adjacent expert operations, with no intervening writes.
     expert_routes: ?struct { off: u32, stride: u32, row0: u32, rows: u32, experts: u32, top_k: u32, compact: bool, tile_mode: u8 = 0 } = null,
     /// Packed BF16 intermediate written by expert_gate_up for immediately following expert_down.
@@ -216,8 +219,11 @@ pub const Engine = struct {
     /// Split decode attention: per-head scores of one row, `scores_stride` words per head.
     scores: ?metal.Buffer = null,
     scores_stride: u32 = 0,
-    /// Two-stage argmax partials: batch x argmax_groups x 3 words.
+    /// Two-stage argmax partials: batch x argmax_groups x 3 words (or fused vocab groups for rows=1).
     partials: ?metal.Buffer = null,
+    next_op_argmax: bool = false,
+    argmax_fused_groups: u32 = 0,
+    argmax_fused_view: ir.View = .{ .state = 0, .col = 0, .width = 0 },
     // ---- prefill-mlx ----
     /// Split-K partial sums of the MLX-arithmetic linears; null unless knobs.mlx_linear.
     splitk: ?metal.Buffer = null,
@@ -263,6 +269,8 @@ pub const Engine = struct {
     /// knobs.relative_stripes: per state, the 16-bit mirror of a K or V cache the
     /// striped attention reads (written with every store), and its stripe records.
     relative_half: ?[]?metal.Buffer = null,
+    /// knobs.lfm_kv_bf16: BF16 KV mirrors for GQA=4 attention ops.
+    kv_half: ?[]?metal.Buffer = null,
     stripe_parts: ?metal.Buffer = null,
     /// Stripe records of the batched striped attention: batch x heads x max_prefill_stripes.
     prefill_parts: ?metal.Buffer = null,
@@ -489,6 +497,13 @@ pub const Engine = struct {
         }
         const independent_launches = if (knobs.concurrent_scratch) try plan.independentLaunches(gpa, steps, program, info) else null;
         errdefer if (independent_launches) |v| gpa.free(v);
+        const decode_steps: ?[]plan.Step = if (head_start != program.head_start) try plan.build(gpa, program, knobs.fusion(), info) else null;
+        errdefer if (decode_steps) |v| gpa.free(v);
+        const decode_independent: ?[]bool = if (decode_steps) |ds|
+            (if (knobs.concurrent_scratch) try plan.independentLaunches(gpa, ds, program, info) else null)
+        else
+            null;
+        errdefer if (decode_independent) |v| gpa.free(v);
         // prefill objective (prefill search): room for the widest q4 linear input.
         var prep: ?metal.Buffer = null;
         var prep_xsum: u32 = 0;
@@ -519,10 +534,16 @@ pub const Engine = struct {
                 },
                 else => {},
             };
-            if (scores_stride != 0) scores = try ctx.alloc(words_needed * scores_stride);
+            if (scores_stride != 0) {
+                const flash_words: usize = if (knobs.decode_attention == 4) words_needed * 64 * 132 else 0;
+                scores = try ctx.alloc(@max(words_needed * scores_stride, flash_words));
+            }
         }
         errdefer if (scores) |b| b.deinit();
-        const partials: ?metal.Buffer = if (knobs.decode_argmax != 0) try ctx.alloc(@as(usize, batch) * argmax_groups * 3) else null;
+        const partials: ?metal.Buffer = if (knobs.decode_argmax != 0) blk: {
+            const fused_groups = (@as(usize, program.meta.vocab) + 15) / 16;
+            break :blk try ctx.alloc(@max(@as(usize, batch) * argmax_groups, fused_groups) * 3);
+        } else null;
         errdefer if (partials) |b| b.deinit();
         const splitk: ?metal.Buffer = if (knobs.mlx_linear) try ctx.alloc(mlx_splitk_words) else null;
         errdefer if (splitk) |b| b.deinit();
@@ -651,6 +672,27 @@ pub const Engine = struct {
                 stripe_parts = try ctx.alloc(part_words * (@as(usize, if (knobs.relative_long_fast) @min(batch, 8) else 1)));
                 if (knobs.relative_tile_prefill and batch >= 8) prefill_parts = try ctx.alloc(@as(usize, @min(batch, min_tile_rows)) * striped_heads * max_prefill_stripes * 130);
             }
+        }
+        var kv_half: ?[]?metal.Buffer = null;
+        errdefer if (kv_half) |kh| {
+            for (kh) |h| if (h) |b| b.deinit();
+            gpa.free(kh);
+        };
+        if (knobs.lfm_kv_bf16) {
+            const kh = try gpa.alloc(?metal.Buffer, n);
+            @memset(kh, null);
+            kv_half = kh;
+            for (program.ops) |op| switch (op) {
+                .attention => |a| if (a.dim == 128 and a.heads % a.kv_heads == 0 and a.heads / a.kv_heads == 4) {
+                    for ([_]ir.StateId{ a.keys, a.values }) |id| if (kh[id] == null) {
+                        const s = program.states[id];
+                        const buf = try ctx.alloc((@as(usize, s.capacity(batch, context)) * s.width + 1) / 2);
+                        @memset(buf.floats(), 0);
+                        kh[id] = buf;
+                    };
+                },
+                else => {},
+            };
         }
         // knobs.relative_bias16 / knobs.relative_inline_bias: qualify bias states with 2 users (producer + relative_attention).
         var bias16_ok: ?[]bool = null;
@@ -1009,6 +1051,8 @@ pub const Engine = struct {
             .bound = bound,
             .steps = steps,
             .independent_launches = independent_launches,
+            .decode_steps = decode_steps,
+            .decode_independent = decode_independent,
             .head_start = head_start,
             .row_needs = row_needs,
             .op_needs = op_needs,
@@ -1034,6 +1078,7 @@ pub const Engine = struct {
             .hw = hw,
             .relative_parts = relative_parts,
             .relative_half = relative_half,
+            .kv_half = kv_half,
             .stripe_parts = stripe_parts,
             .prefill_parts = prefill_parts,
             .lsa_layers = lsa_layers,
@@ -1074,6 +1119,8 @@ pub const Engine = struct {
         self.gpa.free(self.bound);
         self.gpa.free(self.steps);
         if (self.independent_launches) |v| self.gpa.free(v);
+        if (self.decode_steps) |v| self.gpa.free(v);
+        if (self.decode_independent) |v| self.gpa.free(v);
         if (self.row_needs) |v| self.gpa.free(v);
         if (self.op_needs) |v| self.gpa.free(v);
         if (self.bias16_ok) |v| self.gpa.free(v);
@@ -1094,6 +1141,10 @@ pub const Engine = struct {
         if (self.relative_half) |hs| {
             for (hs) |h| if (h) |b| b.deinit();
             self.gpa.free(hs);
+        }
+        if (self.kv_half) |kh| {
+            for (kh) |h| if (h) |b| b.deinit();
+            self.gpa.free(kh);
         }
         if (self.stripe_parts) |b| b.deinit();
         if (self.prefill_parts) |b| b.deinit();
@@ -1186,6 +1237,29 @@ pub const Engine = struct {
                 const m_rows = @min(cap, mirror_pad);
                 if (m_rows > 0) {
                     @memcpy(dst[@as(usize, cap) * width ..][0 .. m_rows * width], dst[0 .. m_rows * width]);
+                }
+            }
+        }
+        if (self.kv_half) |kh| {
+            for (self.program.states, 0..) |s, id| {
+                const half_buf = kh[id] orelse continue;
+                const src_buf = self.caches[id] orelse return error.MissingBackingCache;
+                const src = src_buf.floats();
+                const dst = half_buf.structs(u16);
+                const cap = s.capacity(self.batch, self.context);
+                const width: usize = s.width;
+                const n_pack: usize = if (s.kind == .sequence) @min(position, cap) else cap;
+                for (0..n_pack) |slot| {
+                    const s_row = src[slot * width ..][0..width];
+                    const d_row = dst[slot * width ..][0..width];
+                    for (s_row, d_row) |v, *h| {
+                        const bits: u32 = @bitCast(v);
+                        const rounded = if ((bits & 0x7f800000) == 0x7f800000) bits else bits +% 0x7fff +% ((bits >> 16) & 1);
+                        h.* = @truncate(rounded >> 16);
+                    }
+                }
+                if (n_pack * width < @as(usize, cap) * width) {
+                    @memset(dst[n_pack * width .. @as(usize, cap) * width], 0);
                 }
             }
         }
@@ -1318,6 +1392,11 @@ pub const Engine = struct {
         self.bias16 = null;
         self.inline_bias = null;
         self.force_barrier = false;
+        self.next_op_argmax = false;
+        self.argmax_fused_groups = 0;
+        const single_row_fast = T == 1 and out_first == 0 and trace == null and self.tap == null and self.capture == null and self.embed_override == null and self.row_needs == null;
+        const active_steps = if (single_row_fast) (self.decode_steps orelse self.steps) else self.steps;
+        const active_indep = if (single_row_fast) (self.decode_independent orelse self.independent_launches) else self.independent_launches;
         const early_on = (T <= 8 and trace == null and self.tap == null and self.knobs.concurrent_scratch);
         const early_at: u64 = 100;
         const early2_at: u64 = 600;
@@ -1326,7 +1405,7 @@ pub const Engine = struct {
         errdefer if ((flushed_early > 0 or !wait_finish) and gpu.pending(self.ctx) != 0) gpu.drain(self.ctx, 0) catch {};
         var skipped_barrier = false;
         var embed_override_done = false;
-        for (self.steps, 0..) |step, step_i| {
+        for (active_steps, 0..) |step, step_i| {
             const first = step.first();
             const head = first >= (if (trace != null) self.program.head_start else self.head_start);
             const step_out_first = if (self.capture != null and first <= capture_head_end) trim_first else out_first;
@@ -1338,7 +1417,7 @@ pub const Engine = struct {
                 if (row0 == T) {
                     // A skipped step that would have ended a run of overlapping launches
                     // still has to end it: the next launch was only checked against it.
-                    if (self.independent_launches) |v| skipped_barrier = skipped_barrier or !v[step_i];
+                    if (active_indep) |v| skipped_barrier = skipped_barrier or !v[step_i];
                     continue;
                 }
             };
@@ -1364,7 +1443,7 @@ pub const Engine = struct {
                     .controller_merge, .bf16_projections, .inkling_conv => T <= 8,
                     else => false,
                 };
-                if (trace == null and self.tap == null) if (self.independent_launches) |v| {
+                if (trace == null and self.tap == null) if (active_indep) |v| {
                     if (new_chunk or (((step_i == 0 or (allow_concurrent and v[step_i])) and !skipped_barrier and !self.force_barrier))) self.ctx.nano_dispatch_flags = gpu.d2_concurrent;
                 };
                 new_chunk = false;
@@ -1373,25 +1452,36 @@ pub const Engine = struct {
                 defer self.ctx.nano_dispatch_flags = null;
                 switch (step) {
                     .op => |i| {
+                        const op = self.program.ops[i];
+                        if (op != .argmax) self.argmax_fused_groups = 0;
+                        self.next_op_argmax = false;
+                        defer self.next_op_argmax = false;
+                        if (single_row_fast and op == .linear and step_i + 1 < active_steps.len and active_steps[step_i + 1] == .op) {
+                            const next_op = self.program.ops[active_steps[step_i + 1].op];
+                            if (next_op == .argmax and std.meta.eql(next_op.argmax.x, op.linear.out)) {
+                                self.next_op_argmax = true;
+                            }
+                        }
                         self.expert_bf16_out = false;
-                        if (trace == null and self.tap == null and self.knobs.expert_bf16_io and self.program.ops[i] == .expert_gate_up and step_i + 1 < self.steps.len) {
-                            if (self.steps[step_i + 1] == .op) {
-                                const j = self.steps[step_i + 1].op;
+                        if (trace == null and self.tap == null and self.knobs.expert_bf16_io and op == .expert_gate_up and step_i + 1 < active_steps.len) {
+                            if (active_steps[step_i + 1] == .op) {
+                                const j = active_steps[step_i + 1].op;
                                 if (self.program.ops[j] == .expert_down) {
                                     const cut = if (trace != null) self.program.head_start else self.head_start;
-                                    const next_first = self.steps[step_i + 1].first();
+                                    const next_first = active_steps[step_i + 1].first();
                                     const next_out = if (self.capture != null and next_first <= capture_head_end) trim_first else out_first;
                                     const next_row0: u32 = if (next_first >= cut) next_out else if (self.row_needs) |needs| needs[step_i + 1].firstRow(T, trim_first, self.knobs.tail_trim) else 0;
-                                    if (next_row0 == row0 and self.canPairExpertBf16(self.program.ops[i].expert_gate_up, self.program.ops[j].expert_down, T - row0)) {
+                                    if (next_row0 == row0 and self.canPairExpertBf16(op.expert_gate_up, self.program.ops[j].expert_down, T - row0)) {
                                         self.expert_bf16_out = true;
                                     }
                                 }
                             }
                         }
                         defer self.expert_bf16_out = false;
-                        try self.encode(self.program.ops[i], row0, T - row0);
+                        try self.encode(op, row0, T - row0);
                     },
                     else => {
+                        self.argmax_fused_groups = 0;
                         self.expert_routes = null;
                         self.expert_up_bf16 = null;
                         self.exl3_meta_key = null;
@@ -2642,6 +2732,13 @@ pub const Engine = struct {
                     self.prepWritten(l.out);
                     return;
                 }
+                if (rows >= 64 and self.knobs.mlx_bf16_qmm and lfmQmmApplies(w, &p)) {
+                    const tgs = ((@as(usize, p.m) + 31) / 32) * ((@as(usize, rows) + 63) / 64);
+                    try gpu.dispatch(self.ctx, "mk_lfm_qmm_bf16_g64", &.{ qb[0], qb[1], qb[2], self.arena }, &p, tgs * 128, 128);
+                    self.prepWritten(l.out);
+                    self.x2Written(l.out);
+                    return;
+                }
                 // c2-prefill-mlx (knob mlx_qmm2): the products stock MLX runs unsplit, restructured.
                 if (rows > 1 and self.knobs.mlx_qmm2 and self.splitk != null and mlxApplies(w, p.n, p.m, rows) and mlx2Applies(&p, 64)) {
                     try mlx2Linear(self.ctx, qb, self.arena, &p);
@@ -2662,19 +2759,37 @@ pub const Engine = struct {
                     try gpu.dispatch(self.ctx, mmKernel("mk_mm_q4", self.knobs), &.{ qb[0], qb[1], qb[2], self.arena, self.prep.? }, &p, simds * 32, self.knobs.mm_group);
                     self.prepWritten(l.out);
                 } else if (q4Fast(w, p.n)) {
-                    const R = if (rows == 1) self.knobs.decode_rows else self.knobs.prefill_rows;
-                    const TT = if (rows == 1) self.knobs.decode_tokens else self.knobs.prefill_tokens;
-                    const simds = ((@as(usize, p.m) + R - 1) / R) * ((@as(usize, rows) + TT - 1) / TT);
-                    const kernel = if (self.knobs.decode_q4_static and rows == 1 and R == 2 and TT == 1 and p.group == 64 and p.sdtype == 2 and p.bdtype == 2)
-                        switch (p.n) {
-                            2048 => "mk_linear_q4_static_2048",
-                            7680 => "mk_linear_q4_static_7680",
-                            8192 => "mk_linear_q4_static_8192",
-                            else => tileKernel("mk_linear_q4", R, TT),
+                    if (self.next_op_argmax and self.knobs.decode_q4_static and rows == 1 and self.partials != null and
+                        p.n == 2048 and p.m >= 16384 and p.group == 64 and p.sdtype == 2 and p.bdtype == 2)
+                    {
+                        const groups = (p.m + 15) / 16;
+                        try gpu.dispatch(self.ctx, "mk_linear_q4_static_2048_r2_argmax", &.{ qb[0], qb[1], qb[2], self.arena, self.partials.? }, &p, @as(usize, groups) * 256, 256);
+                        self.argmax_fused_groups = groups;
+                        self.argmax_fused_view = l.out;
+                    } else if (rows == 1 and self.knobs.decode_q4_fast and p.group == 64 and p.sdtype == 2 and p.bdtype == 2 and
+                        p.x % 4 == 0 and ((p.n == 2048 and p.m < 16384) or p.n == 7680))
+                    {
+                        const tgs = (p.m + 1) / 2;
+                        if (p.n == 2048) {
+                            try gpu.dispatch(self.ctx, "mk_lfm_q4_splitk_2048", &.{ qb[0], qb[1], qb[2], self.arena }, &p, @as(usize, tgs) * 128, 128);
+                        } else {
+                            try gpu.dispatch(self.ctx, "mk_lfm_q4_splitk_7680", &.{ qb[0], qb[1], qb[2], self.arena }, &p, @as(usize, tgs) * 256, 256);
                         }
-                    else
-                        tileKernel("mk_linear_q4", R, TT);
-                    try gpu.dispatch(self.ctx, kernel, &.{ qb[0], qb[1], qb[2], self.arena }, &p, simds * 32, self.knobs.linear_group);
+                    } else {
+                        const R = if (rows == 1) self.knobs.decode_rows else self.knobs.prefill_rows;
+                        const TT = if (rows == 1) self.knobs.decode_tokens else self.knobs.prefill_tokens;
+                        const simds = ((@as(usize, p.m) + R - 1) / R) * ((@as(usize, rows) + TT - 1) / TT);
+                        const kernel = if (self.knobs.decode_q4_static and rows == 1 and R == 2 and TT == 1 and p.group == 64 and p.sdtype == 2 and p.bdtype == 2)
+                            switch (p.n) {
+                                2048 => "mk_linear_q4_static_2048",
+                                7680 => "mk_linear_q4_static_7680",
+                                8192 => "mk_linear_q4_static_8192",
+                                else => tileKernel("mk_linear_q4", R, TT),
+                            }
+                        else
+                            tileKernel("mk_linear_q4", R, TT);
+                        try gpu.dispatch(self.ctx, kernel, &.{ qb[0], qb[1], qb[2], self.arena }, &p, simds * 32, self.knobs.linear_group);
+                    }
                 } else if (self.knobs.bf16_prefill_matrix and rows >= 16 and l.input_bf16 and
                     w.tensor.dtype == .bf16 and w.quant == null and p.m >= @as(u32, if (self.knobs.bf16_matrix_small) 64 else 512) and p.m % 64 == 0 and
                     p.n >= @as(u32, if (self.knobs.bf16_matrix_small) 32 else 512) and p.n % 32 == 0 and
@@ -2931,6 +3046,11 @@ pub const Engine = struct {
                     }
                     try gpu.dispatch(self.ctx, "mk_store", &.{ self.arena, self.caches[s.dst].? }, &p, @as(usize, rows) * p.n, 256);
                     try gpu.dispatch(self.ctx, "mk_pack_bf16", &.{ self.arena, half }, &p, @as(usize, rows) * p.n, 256);
+                    try self.encodeLsaPool(s.dst, row0, rows);
+                    return;
+                };
+                if (self.kv_half) |kh| if (kh[s.dst]) |half| {
+                    try gpu.dispatch(self.ctx, "mk_lfm_store_kv_bf16", &.{ self.arena, self.caches[s.dst].?, half }, &p, @as(usize, rows) * p.n, 256);
                     try self.encodeLsaPool(s.dst, row0, rows);
                     return;
                 };
@@ -3241,6 +3361,12 @@ pub const Engine = struct {
                 p.y = o.off;
                 p.ys = o.stride;
                 p.n = m.x.width;
+                if (rows == 1 and self.argmax_fused_groups != 0 and std.meta.eql(self.argmax_fused_view, m.x)) {
+                    p.every = self.argmax_fused_groups;
+                    self.argmax_fused_groups = 0;
+                    try gpu.dispatch(self.ctx, "mk_dec_argmax_final", &.{ self.arena, self.partials.? }, &p, 256, 256);
+                    return;
+                }
                 if (self.partials) |part| {
                     // decode search: two-stage argmax (decode_argmax = 1).
                     p.every = argmax_groups;
@@ -3694,7 +3820,9 @@ fn encodeFused(self: *Engine, step: plan.Step, row0: u32, rows: u32) !void {
     switch (step) {
         .op => unreachable,
         .bf16_cast => |i| try self.encodeRound(ops[i], row0, rows, true),
-        .projections => |m| if (rows > 1 and (self.prep != null or self.splitk != null or self.x2prep != null)) {
+        .projections => |m| if (rows >= 64 and self.knobs.mlx_bf16_qmm and try encodeLfmMulti(self, ops[m.first..][0..m.count], row0, rows)) {
+            return;
+        } else if (rows > 1 and (self.prep != null or self.splitk != null or self.x2prep != null)) {
             // prefill-mlx (knob mlx_multi): the unsplit ones in one launch, the rest alone.
             var done: [4]bool = @splat(false);
             if (self.knobs.mlx_multi and self.splitk != null) try encodeMlxMulti(self, ops[m.first..][0..m.count], &done, row0, rows);
@@ -3704,26 +3832,49 @@ fn encodeFused(self: *Engine, step: plan.Step, row0: u32, rows: u32) !void {
         } else {
             var x: gpu.ParamsX = .{ .p = p, .count = m.count };
             const l0 = ops[m.first].linear;
+            const w0 = self.bound[l0.w];
             const xin = self.words(l0.x);
             x.p.x = xin.off;
             x.p.xs = xin.stride;
             x.p.n = l0.x.width;
-            x.p.group = self.bound[l0.w].quant.?.group_size;
+            x.p.group = w0.quant.?.group_size;
+            var same_buf = true;
+            var splitk_ok = self.knobs.decode_q4_fast and rows == 1 and x.p.n == 2048 and x.p.group == 64 and x.p.x % 4 == 0;
+            var splitk_tgs: usize = 0;
+            for (0..m.count) |k| {
+                const l = ops[m.first + k].linear;
+                const w = self.bound[l.w];
+                const q = w.quant.?;
+                if (@intFromPtr(w.buffer.handle) != @intFromPtr(w0.buffer.handle) or
+                    @intFromPtr(q.scales.handle) != @intFromPtr(w0.buffer.handle) or
+                    @intFromPtr(q.biases.handle) != @intFromPtr(w0.buffer.handle)) same_buf = false;
+                x.mat[k] = mat(self, w, l.out);
+                if (x.mat[k].sdtype != 2 or x.mat[k].bdtype != 2) splitk_ok = false;
+                splitk_tgs += (l.out.width + 1) / 2;
+            }
+            if (splitk_ok and same_buf) {
+                try gpu.dispatch(self.ctx, "mk_lfm_multi_q4_splitk_2048", &.{ w0.buffer, self.arena }, &x, splitk_tgs * 128, 128);
+                return;
+            }
             const tile = linearTile(self, rows);
             const tiles_t = (@as(usize, rows) + tile.t - 1) / tile.t;
             var simds: usize = 0;
             for (0..m.count) |k| {
                 const l = ops[m.first + k].linear;
-                x.mat[k] = mat(self, self.bound[l.w], l.out);
                 simds += ((@as(usize, l.out.width) + tile.r - 1) / tile.r) * tiles_t;
             }
             const kernel = if (staticFusedQ4(self, &x)) "mk_multi_q4_static_2048" else tileKernel("mk_multi_q4", tile.r, tile.t);
-            try gpu.dispatch(self.ctx, kernel, &.{ self.bound[l0.w].buffer, self.arena }, &x, simds * 32, self.knobs.linear_group);
+            try gpu.dispatch(self.ctx, kernel, &.{ w0.buffer, self.arena }, &x, simds * 32, self.knobs.linear_group);
         },
         .glu => |i| {
             const l0 = ops[i].linear;
             const l1 = ops[i + 1].linear;
             const b = ops[i + 2].binary;
+            if (rows >= 64 and self.knobs.mlx_bf16_qmm and try encodeLfmGlu(self, l0, l1, b, row0, rows)) {
+                self.prepWritten(b.out);
+                self.x2Written(b.out);
+                return;
+            }
             if (rows > 1 and self.x2prep != null) {
                 // climb 2, exact prefill: gate, up and the product as the reference's three operations.
                 for (0..3) |k| try self.encode(ops[i + k], row0, rows);
@@ -3758,6 +3909,13 @@ fn encodeFused(self: *Engine, step: plan.Step, row0: u32, rows: u32) !void {
             x.p.group = self.bound[l0.w].quant.?.group_size;
             x.mat[0] = mat(self, self.bound[l0.w], l0.out);
             x.mat[1] = mat(self, self.bound[l1.w], l1.out);
+            if (rows == 1 and self.knobs.decode_q4_fast and x.p.n == 2048 and x.p.group == 64 and x.p.x % 4 == 0 and
+                x.mat[0].sdtype == 2 and x.mat[0].bdtype == 2 and x.mat[1].sdtype == 2 and x.mat[1].bdtype == 2)
+            {
+                const tgs = (l0.out.width + 1) / 2;
+                try gpu.dispatch(self.ctx, "mk_lfm_glu_q4_splitk_2048", &.{ self.bound[l0.w].buffer, self.arena }, &x, @as(usize, tgs) * 128, 128);
+                return;
+            }
             if (rows > 1 and self.prep != null) {
                 // prefill objective (prefill search)
                 x.p.z = try self.prepare(l0.x, row0, rows);
@@ -3768,10 +3926,13 @@ fn encodeFused(self: *Engine, step: plan.Step, row0: u32, rows: u32) !void {
                 self.prepWritten(b.out);
                 return;
             }
+            if (staticFusedQ4(self, &x)) {
+                try gpu.dispatch(self.ctx, "mk_glu_q4_static_2048_r1", &.{ self.bound[l0.w].buffer, self.arena }, &x, @as(usize, l0.out.width) * 32, self.knobs.linear_group);
+                return;
+            }
             const tile = linearTile(self, rows);
             const simds = ((@as(usize, l0.out.width) + tile.r - 1) / tile.r) * ((@as(usize, rows) + tile.t - 1) / tile.t);
-            const kernel = if (staticFusedQ4(self, &x)) "mk_glu_q4_static_2048" else tileKernel("mk_glu_q4", tile.r, tile.t);
-            try gpu.dispatch(self.ctx, kernel, &.{ self.bound[l0.w].buffer, self.arena }, &x, simds * 32, self.knobs.linear_group);
+            try gpu.dispatch(self.ctx, tileKernel("mk_glu_q4", tile.r, tile.t), &.{ self.bound[l0.w].buffer, self.arena }, &x, simds * 32, self.knobs.linear_group);
         },
         .norms => |i| {
             const n1 = ops[i].rmsnorm;
@@ -3836,7 +3997,7 @@ fn encodeFused(self: *Engine, step: plan.Step, row0: u32, rows: u32) !void {
                 try gpu.dispatch(self.ctx, rows_kernel, &.{ self.caches[cv.src].?, w.buffer, self.arena }, &p, @as(usize, rows) * p.n, 256);
                 return;
             }
-            try gpu.dispatch(self.ctx, "mk_gated_conv", &.{ self.caches[cv.src].?, w.buffer, self.arena }, &p, p.n, 64);
+            try gpu.dispatch(self.ctx, "mk_gated_conv", &.{ self.caches[cv.src].?, w.buffer, self.arena }, &p, p.n, if (p.n >= 256) @as(usize, 256) else 64);
         },
         .gate => |i| {
             const a = ops[i].attention;
@@ -4672,7 +4833,6 @@ fn encodeDecodeAttention(self: *Engine, a: @FieldType(ir.Op, "attention"), gate:
     const position = self.position + row0;
     const start: u32 = if (a.window != 0 and position + 1 > a.window) position + 1 - a.window else 0;
     const span = position - start + 1;
-    if (span > self.scores_stride or @as(usize, a.heads) * self.scores_stride > self.scores.?.floats().len) return false;
     const q = self.words(a.q);
     var p: gpu.Params = .{ .rows = 1, .row0 = row0, .pos = self.position };
     p.x = q.off;
@@ -4683,6 +4843,57 @@ fn encodeDecodeAttention(self: *Engine, a: @FieldType(ir.Op, "attention"), gate:
     p.window = a.window;
     p.scale = a.scale;
     p.capacity = capacity;
+    const o = if (gate) |b| self.words(b.out) else self.words(a.out);
+    if (self.knobs.decode_attention == 4 and a.dim == 128 and G == 4 and
+        q.off % 4 == 0 and q.stride % 4 == 0 and o.off % 4 == 0 and o.stride % 4 == 0)
+    {
+        const use_bf16 = if (self.kv_half) |kh| (kh[a.keys] != null and kh[a.values] != null) else false;
+        const linear_flash = a.window == 0 and position < capacity and
+            k.kind == .sequence and self.program.states[a.values].kind == .sequence;
+        p.y = o.off;
+        p.ys = o.stride;
+        if (gate) |b| {
+            const g = self.words(b.b);
+            p.z = g.off;
+            p.zs = g.stride;
+            p.act_b = @backingInt(b.b_act);
+            p.flags |= gpu.flag_dec_gated;
+        }
+        const k_buf = if (use_bf16) self.kv_half.?[a.keys].? else self.caches[a.keys].?;
+        const v_buf = if (use_bf16) self.kv_half.?[a.values].? else self.caches[a.values].?;
+        if (span <= 512) {
+            const single_name: [:0]const u8 = if (use_bf16)
+                (if (linear_flash) "mk_dec_flash_single_bf16_linear" else "mk_dec_flash_single_bf16")
+            else
+                (if (linear_flash) "mk_dec_flash_single_f32_linear" else "mk_dec_flash_single_f32");
+            try gpu.dispatch(self.ctx, single_name, &.{ self.arena, k_buf, v_buf }, &p, @as(usize, a.heads) * 256, 256);
+            return true;
+        }
+        var p_cnt: u32 = if (span <= 1024)
+            16
+        else if (span <= 4096)
+            32
+        else
+            @min(@as(u32, 64), (span + 127) / 128);
+        const chunk = (span + p_cnt - 1) / p_cnt;
+        p_cnt = (span + chunk - 1) / chunk;
+        if (p_cnt == 1 or @as(usize, a.heads) * p_cnt * 132 <= self.scores.?.floats().len) {
+            p.m = p_cnt;
+            p.taps = chunk;
+            p.every = p_cnt;
+            const part_name: [:0]const u8 = if (use_bf16)
+                (if (linear_flash) "mk_dec_flash_part_bf16_linear" else "mk_dec_flash_part_bf16")
+            else
+                (if (linear_flash) "mk_dec_flash_part_f32_linear" else "mk_dec_flash_part_f32");
+            try gpu.dispatch(self.ctx, part_name, &.{ self.arena, k_buf, v_buf, self.scores.? }, &p, @as(usize, a.kv_heads) * p_cnt * 128, 128);
+            if (p_cnt > 1) {
+                self.ctx.nano_dispatch_flags = null;
+                try gpu.dispatch(self.ctx, "mk_dec_flash_merge", &.{ self.arena, self.scores.? }, &p, @as(usize, a.heads) * 4 * 128, 128);
+            }
+            return true;
+        }
+    }
+    if (span > self.scores_stride or @as(usize, a.heads) * self.scores_stride > self.scores.?.floats().len) return false;
     p.every = self.scores_stride;
     const chunks = (span + dec_chunk - 1) / dec_chunk;
     p.m = chunks;
@@ -4694,14 +4905,13 @@ fn encodeDecodeAttention(self: *Engine, a: @FieldType(ir.Op, "attention"), gate:
         break :blk n;
     };
     const scores = self.scores.?;
-    const linear = self.knobs.decode_attention == 3 and a.window == 0 and position < capacity and
+    const linear = self.knobs.decode_attention >= 3 and a.window == 0 and position < capacity and
         k.kind == .sequence and self.program.states[a.values].kind == .sequence and G == 4 and (a.dim == 64 or a.dim == 128);
     const scores_name = if (linear)
         (if (a.dim == 64) "mk_dec_scores_linear_e2_g4" else "mk_dec_scores_linear_e4_g4")
     else
         names[std.math.log2_int(u32, E)][std.math.log2_int(u32, G)];
     try gpu.dispatch(self.ctx, scores_name, &.{ self.arena, self.caches[a.keys].?, scores }, &p, @as(usize, a.kv_heads) * chunks * 32, 256);
-    const o = if (gate) |b| self.words(b.out) else self.words(a.out);
     p.y = o.off;
     p.ys = o.stride;
     if (gate) |b| {
@@ -4711,6 +4921,7 @@ fn encodeDecodeAttention(self: *Engine, a: @FieldType(ir.Op, "attention"), gate:
         p.act_b = @backingInt(b.b_act);
         p.flags |= gpu.flag_dec_gated;
     }
+    self.ctx.nano_dispatch_flags = null;
     try gpu.dispatch(self.ctx, if (linear) "mk_dec_chain_linear" else "mk_dec_chain_block", &.{ self.arena, self.caches[a.values].?, scores }, &p, @as(usize, a.heads) * E * 256, 256);
     return true;
 }
@@ -4774,6 +4985,12 @@ fn encodeAttnPrep(self: *Engine, i: u32, row0: u32, rows: u32) !void {
     if (r1.fast_trig) p.flags |= gpu.flag_fast_trig;
     const tg = gpu.normThreads(r1.dim);
     const units = @as(usize, r1.heads) + 2 * @as(usize, r2.heads);
+    if (self.kv_half) |kh| {
+        if (kh[s1.dst] != null and kh[s2.dst] != null) {
+            try gpu.dispatch(self.ctx, "mk_dec_attn_prep_bf16", &.{ wq.buffer, wk.buffer, self.arena, self.tables, self.caches[s1.dst].?, self.caches[s2.dst].?, kh[s1.dst].?, kh[s2.dst].? }, &p, @as(usize, rows) * units * tg, tg);
+            return;
+        }
+    }
     try gpu.dispatch(self.ctx, "mk_dec_attn_prep", &.{ wq.buffer, wk.buffer, self.arena, self.tables, self.caches[s1.dst].?, self.caches[s2.dst].? }, &p, @as(usize, rows) * units * tg, tg);
 }
 
@@ -4921,13 +5138,17 @@ fn d2Encode(self: *Engine, pos: u32, gen: ?u32) !void {
     self.inline_bias = null;
     if (self.lsa_slot_valid) |sv| @memset(sv, null);
     self.force_barrier = false;
+    self.next_op_argmax = false;
+    self.argmax_fused_groups = 0;
     if (gen) |g| {
         // Keep mk_d2_gate_packed sequential on `arena` (no d2_concurrent) so Metal tracks the RAW hazard from CB(k).
         var p: gpu.Params = .{ .every = g, .n = self.knobs.d2_gate_spins };
         try gpu.dispatch(self.ctx, "mk_d2_gate_packed", &.{ self.d2_gate_buf.?, self.arena }, &p, 32, 32);
     }
-    for (self.steps, 0..) |step, step_i| {
-        if (self.independent_launches) |v| {
+    const active_steps = self.decode_steps orelse self.steps;
+    const active_indep = self.decode_independent orelse self.independent_launches;
+    for (active_steps, 0..) |step, step_i| {
+        if (active_indep) |v| {
             // When gated, step 0 needs a barrier after mk_d2_gate_packed before running.
             if (((gen == null and step_i == 0) or (step_i > 0 and v[step_i])) and !self.force_barrier) self.ctx.nano_dispatch_flags = gpu.d2_concurrent;
         }
@@ -4936,9 +5157,18 @@ fn d2Encode(self: *Engine, pos: u32, gen: ?u32) !void {
         switch (step) {
             .op => |i| {
                 const op = self.program.ops[i];
+                if (op != .argmax) self.argmax_fused_groups = 0;
+                self.next_op_argmax = false;
+                defer self.next_op_argmax = false;
+                if (op == .linear and step_i + 1 < active_steps.len and active_steps[step_i + 1] == .op) {
+                    const next_op = self.program.ops[active_steps[step_i + 1].op];
+                    if (next_op == .argmax and std.meta.eql(next_op.argmax.x, op.linear.out)) {
+                        self.next_op_argmax = true;
+                    }
+                }
                 self.expert_bf16_out = false;
-                if (self.knobs.expert_bf16_io and op == .expert_gate_up and step_i + 1 < self.steps.len and self.steps[step_i + 1] == .op) {
-                    const next_op = self.program.ops[self.steps[step_i + 1].op];
+                if (self.knobs.expert_bf16_io and op == .expert_gate_up and step_i + 1 < active_steps.len and active_steps[step_i + 1] == .op) {
+                    const next_op = self.program.ops[active_steps[step_i + 1].op];
                     if (next_op == .expert_down and self.canPairExpertBf16(op.expert_gate_up, next_op.expert_down, 1)) {
                         self.expert_bf16_out = true;
                     }
@@ -4947,6 +5177,7 @@ fn d2Encode(self: *Engine, pos: u32, gen: ?u32) !void {
                 if (gen != null and op == .embed) try d2EncodeEmbed(self, op.embed, gen.?) else try self.encode(op, 0, 1);
             },
             else => {
+                self.argmax_fused_groups = 0;
                 self.expert_routes = null;
                 self.expert_up_bf16 = null;
                 try encodeFused(self, step, 0, 1);
@@ -5479,6 +5710,68 @@ pub fn mlxApplies(w: weights.Weight, k: u32, n: u32, rows: u32) bool {
     const q = w.quant orelse return false;
     return q4Fast(w, k) and (q.group_size == 32 or q.group_size == 64 or q.group_size == 128) and k % 32 == 0 and
         q.scale_dtype == q.bias_dtype and q.scale_dtype <= 2 and rows >= mlxVectorLimit(k, n);
+}
+
+fn lfmQmmApplies(w: weights.Weight, p: *const gpu.Params) bool {
+    const q = w.quant orelse return false;
+    return q4Fast(w, p.n) and p.n % 64 == 0 and q.group_size == 64 and
+        q.scale_dtype == 2 and q.bias_dtype == 2 and
+        p.x % 2 == 0 and p.xs % 2 == 0 and
+        w.tensor.offset % 2 == 0 and q.scale_offset % 2 == 0 and q.bias_offset % 2 == 0;
+}
+
+fn encodeLfmMulti(self: *Engine, lin: []const ir.Op, row0: u32, rows: u32) !bool {
+    if (lin.len < 2 or lin.len > 6) return false;
+    const l0 = lin[0].linear;
+    const w0 = self.bound[l0.w];
+    const xin = self.words(l0.x);
+    var x: gpu.ParamsX = .{ .p = .{ .rows = rows, .row0 = row0, .pos = self.position, .x = xin.off, .xs = xin.stride, .n = l0.x.width, .group = 64 }, .count = @intCast(lin.len) };
+    var tgs: usize = 0;
+    for (lin, 0..) |op, k| {
+        const l = op.linear;
+        const w = self.bound[l.w];
+        const q = w.quant orelse return false;
+        if (!lfmQmmApplies(w, &x.p)) return false;
+        if (@intFromPtr(w.buffer.handle) != @intFromPtr(w0.buffer.handle) or
+            @intFromPtr(q.scales.handle) != @intFromPtr(w0.buffer.handle) or
+            @intFromPtr(q.biases.handle) != @intFromPtr(w0.buffer.handle)) return false;
+        if (l.x.state != l0.x.state or l.x.col != l0.x.col or l.x.width != l0.x.width) return false;
+        x.mat[k] = mat(self, w, l.out);
+        tgs += @as(usize, (l.out.width + 31) / 32) * ((rows + 63) / 64);
+    }
+    try gpu.dispatch(self.ctx, "mk_lfm_multi_bf16_g64", &.{ w0.buffer, self.arena }, &x, tgs * 128, 128);
+    for (lin) |op| {
+        self.prepWritten(op.linear.out);
+        self.x2Written(op.linear.out);
+    }
+    return true;
+}
+
+fn encodeLfmGlu(self: *Engine, l0: @FieldType(ir.Op, "linear"), l1: @FieldType(ir.Op, "linear"), b: @FieldType(ir.Op, "binary"), row0: u32, rows: u32) !bool {
+    if (l0.out.width != l1.out.width) return false;
+    const w0 = self.bound[l0.w];
+    const w1 = self.bound[l1.w];
+    for ([_]weights.Weight{ w0, w1 }) |w| {
+        const q = w.quant orelse return false;
+        if (@intFromPtr(w.buffer.handle) != @intFromPtr(w0.buffer.handle) or
+            @intFromPtr(q.scales.handle) != @intFromPtr(w0.buffer.handle) or
+            @intFromPtr(q.biases.handle) != @intFromPtr(w0.buffer.handle)) return false;
+    }
+    const xin = self.words(l0.x);
+    const o = self.words(b.out);
+    var x: gpu.ParamsX = .{
+        .p = .{ .rows = rows, .row0 = row0, .pos = self.position, .x = xin.off, .xs = xin.stride, .y = o.off, .ys = o.stride, .n = l0.x.width, .group = 64 },
+        .count = 2,
+        .act_a = @backingInt(b.a_act),
+        .act_b = @backingInt(b.b_act),
+        .kind = @backingInt(b.kind),
+    };
+    if (!lfmQmmApplies(w0, &x.p) or !lfmQmmApplies(w1, &x.p)) return false;
+    x.mat[0] = mat(self, w0, l0.out);
+    x.mat[1] = mat(self, w1, l1.out);
+    const tgs = @as(usize, (l0.out.width + 15) / 16) * ((rows + 63) / 64);
+    try gpu.dispatch(self.ctx, "mk_lfm_glu_bf16_g64", &.{ w0.buffer, self.arena }, &x, tgs * 64, 64);
+    return true;
 }
 
 /// Encode stock MLX's quantized_matmul(transpose) for p.rows tokens: p.n = K,

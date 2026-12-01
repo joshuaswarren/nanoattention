@@ -95,6 +95,12 @@ pub const Knobs = struct {
     decode_tokens: u32 = 1,
     /// Specialize the two-row decode tile for fixed K, group-64 and BF16 affine metadata.
     decode_q4_static: bool = false,
+    /// Opt-in LFM fast in-threadgroup Split-K Q4 decode GEMVs (different summation order).
+    decode_q4_fast: bool = false,
+    /// Opt-in BF16 KV cache mirrors for GQA=4 attention ops.
+    lfm_kv_bf16: bool = false,
+    /// Opt-in hardware BF16 MMA (BM=64, BN=64/32, BK=32) Q4 prefill kernels.
+    mlx_bf16_qmm: bool = false,
     prefill_rows: u32 = 2,
     prefill_tokens: u32 = 4,
     /// Threads per threadgroup for the 4-bit linear kernels.
@@ -318,7 +324,7 @@ pub const Knobs = struct {
         for (mm_tiles) |t| tile_ok = tile_ok or (t[0] == self.mm_rows and t[1] == self.mm_tokens and t[2] == self.mm_half);
         if (!tile_ok) return error.InvalidMmTile;
         if (self.mm_group == 0 or self.mm_group % 32 != 0 or self.mm_group > 1024) return error.InvalidMmGroup;
-        if (self.decode_attention != 0 and self.decode_attention != 2 and self.decode_attention != 3) return error.InvalidDecodeAttention;
+        if (self.decode_attention != 0 and self.decode_attention != 2 and self.decode_attention != 3 and self.decode_attention != 4) return error.InvalidDecodeAttention;
         if (self.decode_argmax > 1) return error.InvalidDecodeArgmax;
         if (self.dflash_quant > 3) return error.InvalidDflashQuant;
         if (self.lsa_budget < 4 or self.lsa_budget > 16384 or self.lsa_budget % 4 != 0) return error.InvalidLsaBudget;

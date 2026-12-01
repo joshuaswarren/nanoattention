@@ -45,6 +45,7 @@ inline void mk_mlx2_mm(thread simdgroup_float8x8 (&C)[NMAT][4][2], device const 
     // Dequantization units: thread lid fills 8 consecutive inputs `col` of output row `row` of matrix `mat`.
     uint mat[WU], row[WU], col[WU];
     device const uchar *wp[WU], *sp[WU], *bp[WU];
+    bool even_w[WU];
     MK_UNROLL
     for (uint r = 0; r < WU; ++r) {
         uint c = lid + 64 * r, cc = c % (MK_MLX2_BN * BK / 8);
@@ -55,14 +56,23 @@ inline void mk_mlx2_mm(thread simdgroup_float8x8 (&C)[NMAT][4][2], device const 
         wp[r] = wb + wo[mat[r]] + ulong(o) * (K / 2) + col[r] / 2;
         sp[r] = sb + so[mat[r]] + ulong(o) * (K / GROUP) * esz;
         bp[r] = bb + bo[mat[r]] + ulong(o) * (K / GROUP) * esz;
+        even_w[r] = (wo[mat[r]] & 1ul) == 0ul;
     }
     uchar code[WU][4];
     float s[WU], b[WU];
     auto fetch = [&](uint k0) {
         MK_UNROLL
         for (uint r = 0; r < WU; ++r) {
-            MK_UNROLL
-            for (uint q = 0; q < 4; ++q) code[r][q] = wp[r][k0 / 2 + q];
+            if (even_w[r]) {
+                ushort2 cw = ushort2(*(device const packed_ushort2 *)(wp[r] + k0 / 2));
+                code[r][0] = uchar(cw.x & 0xffu);
+                code[r][1] = uchar(cw.x >> 8);
+                code[r][2] = uchar(cw.y & 0xffu);
+                code[r][3] = uchar(cw.y >> 8);
+            } else {
+                MK_UNROLL
+                for (uint q = 0; q < 4; ++q) code[r][q] = wp[r][k0 / 2 + q];
+            }
             uint g = (k0 + col[r]) / GROUP;
             s[r] = mk_mlx_sb<SDT>(sp[r] + g * esz);
             b[r] = mk_mlx_sb<SDT>(bp[r] + g * esz);

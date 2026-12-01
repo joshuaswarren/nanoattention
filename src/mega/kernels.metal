@@ -71,6 +71,31 @@ inline uint mk_word(device const uchar *w, ulong offset, ulong i) {
     device const uchar *q = w + offset + i * 4ul;
     return uint(q[0]) | (uint(q[1]) << 8) | (uint(q[2]) << 16) | (uint(q[3]) << 24);
 }
+// 4 halfwords (16 4-bit codes = 8 bytes) for a 16-input segment; uses a single
+// 2-byte-aligned packed_ushort4 load when (offset + seg_byte_off) is even.
+inline ushort4 mk_q4_hwords(device const uchar *w, ulong offset, ulong seg_byte_off) {
+    ulong addr = offset + seg_byte_off;
+    if ((addr & 1u) == 0) return ushort4(*(device const packed_ushort4 *)(w + addr));
+    device const uchar *q = w + addr;
+    return ushort4(ushort(uint(q[0]) | (uint(q[1]) << 8)),
+                   ushort(uint(q[2]) | (uint(q[3]) << 8)),
+                   ushort(uint(q[4]) | (uint(q[5]) << 8)),
+                   ushort(uint(q[6]) | (uint(q[7]) << 8)));
+}
+inline float mk_q4_dot4(thread const float *xv, ushort4 h) {
+    uint h0 = h.x, h1 = h.y, h2 = h.z, h3 = h.w;
+    float dot = 0;
+    dot += ((xv[0] * float(h0 & 0x000fu) + xv[1] * float(h0 & 0x00f0u)) + xv[2] * float(h0 & 0x0f00u)) + xv[3] * float(h0 & 0xf000u);
+    dot += ((xv[4] * float(h1 & 0x000fu) + xv[5] * float(h1 & 0x00f0u)) + xv[6] * float(h1 & 0x0f00u)) + xv[7] * float(h1 & 0xf000u);
+    dot += ((xv[8] * float(h2 & 0x000fu) + xv[9] * float(h2 & 0x00f0u)) + xv[10] * float(h2 & 0x0f00u)) + xv[11] * float(h2 & 0xf000u);
+    dot += ((xv[12] * float(h3 & 0x000fu) + xv[13] * float(h3 & 0x00f0u)) + xv[14] * float(h3 & 0x0f00u)) + xv[15] * float(h3 & 0xf000u);
+    return dot;
+}
+inline float mk_bf16_load(device const uchar *b, ulong off, bool even, ulong i) {
+    if (even) return as_type<float>(uint(((device const ushort *)(b + off))[i]) << 16);
+    device const uchar *q = b + off + i * 2ul;
+    return as_type<float>(uint(ushort(uint(q[0]) | (uint(q[1]) << 8))) << 16);
+}
 inline float mk_code(device const uchar *w, ulong offset, uint bits, ulong i) {
     ulong bit = i * bits;
     uint lo = w[offset + bit / 8];
@@ -130,8 +155,66 @@ kernel void mk_rmsnorm(device const uchar *w [[buffer(0)]], device float *arena 
     uint r = tgid / p.heads, g = tgid % p.heads;
     if (r >= p.rows) return;
     uint row = p.row0 + r;
-    device const float *x = arena + p.x + row * p.xs + g * p.n;
-    device float *y = arena + p.y + row * p.ys + g * p.n;
+    ulong xoff = ulong(p.x) + ulong(row) * p.xs + ulong(g) * p.n;
+    ulong yoff = ulong(p.y) + ulong(row) * p.ys + ulong(g) * p.n;
+    device const float *x = arena + xoff;
+    device float *y = arena + yoff;
+    if (p.n <= 4u * tg) {
+        uint base = lid * 4u;
+        float xv[4] = { 0, 0, 0, 0 };
+        float acc = 0;
+        if (base + 4u <= p.n && ((xoff & 3u) == 0u)) {
+            float4 vx = *(device const float4 *)(x + base);
+            xv[0] = vx.x; xv[1] = vx.y; xv[2] = vx.z; xv[3] = vx.w;
+            for (uint j = 0; j < 4u; ++j) acc += xv[j] * xv[j];
+        } else {
+            for (uint j = 0; j < 4u; ++j) if (base + j < p.n) {
+                float v = x[base + j];
+                xv[j] = v;
+                acc += v * v;
+            }
+        }
+        uint nsimds = (tg + 31u) / 32u;
+        acc = simd_sum(acc);
+        if (lane == 0) partial[simd] = acc;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (simd == 0) {
+            acc = simd_sum(lane < nsimds ? partial[lane] : 0.0f);
+            if (lane == 0) partial[32] = metal::precise::rsqrt(acc / float(p.n) + p.eps);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float inv = partial[32];
+        float wt[4] = { 1, 1, 1, 1 };
+        if (p.flags & MK_HAS_WEIGHT) {
+            if (p.dtype == 2u && ((p.w & 1u) == 0u) && base + 4u <= p.n) {
+                ushort4 wh = ushort4(*(device const packed_ushort4 *)(w + p.w + ulong(base) * 2ul));
+                wt[0] = as_type<float>(uint(wh.x) << 16);
+                wt[1] = as_type<float>(uint(wh.y) << 16);
+                wt[2] = as_type<float>(uint(wh.z) << 16);
+                wt[3] = as_type<float>(uint(wh.w) << 16);
+            } else {
+                for (uint j = 0; j < 4u; ++j) if (base + j < p.n) wt[j] = mk_load(w, p.w, p.dtype, base + j);
+            }
+        }
+        if (base + 4u <= p.n && ((yoff & 3u) == 0u)) {
+            float4 vo;
+            for (uint j = 0; j < 4u; ++j) {
+                float v = xv[j] * inv;
+                if (p.flags & MK_ROUND_BF16) v = mk_bf16(v);
+                float res = (p.flags & MK_HAS_WEIGHT) ? wt[j] * v : v;
+                vo[j] = (p.flags & MK_ROUND_OUT) ? mk_bf16(res) : res;
+            }
+            *(device float4 *)(y + base) = vo;
+        } else {
+            for (uint j = 0; j < 4u; ++j) if (base + j < p.n) {
+                float v = xv[j] * inv;
+                if (p.flags & MK_ROUND_BF16) v = mk_bf16(v);
+                float res = (p.flags & MK_HAS_WEIGHT) ? wt[j] * v : v;
+                y[base + j] = (p.flags & MK_ROUND_OUT) ? mk_bf16(res) : res;
+            }
+        }
+        return;
+    }
     float inv = mk_inv_rms(x, p.n, p.eps, lid, tg, simd, lane, partial);
     // Each thread rewrites only words it read itself: in-place is safe.
     for (uint base = lid * 4; base < p.n; base += tg * 4)
@@ -157,7 +240,9 @@ inline void mk_q4_tile(device const uchar *wb, device const uchar *sb, device co
     uint first = (simd / tiles_t) * R, t0 = (simd % tiles_t) * TT;
     if (first >= p.m) return;
     const uint n = K ? K : p.n, group_size = K ? 64u : p.group;
-    uint row_words = n / 8, row_groups = n / group_size, seg_group = group_size / 16;
+    uint row_bytes = n / 2, row_groups = n / group_size, seg_group = group_size / 16;
+    bool aligned_x = ((p.x & 3u) == 0u) && ((p.xs & 3u) == 0u);
+    bool even_s = (p.s & 1ul) == 0ul, even_b = (p.b & 1ul) == 0ul;
     float acc[TT][R];
     for (uint t = 0; t < TT; ++t) for (uint r = 0; r < R; ++r) acc[t][r] = 0;
     for (uint seg = lane; seg < n / 16; seg += 32) {
@@ -166,33 +251,44 @@ inline void mk_q4_tile(device const uchar *wb, device const uchar *sb, device co
             xsum[t] = 0;
             if (!K && t0 + t >= p.rows) continue;
             device const float *x = arena + p.x + (p.row0 + t0 + t) * p.xs + seg * 16;
-            for (uint j = 0; j < 16; j += 4) {
-                float v0 = x[j], v1 = x[j + 1], v2 = x[j + 2], v3 = x[j + 3];
-                xsum[t] += v0 + v1 + v2 + v3;
-                xv[t][j] = v0;
-                xv[t][j + 1] = v1 / 16.0f;
-                xv[t][j + 2] = v2 / 256.0f;
-                xv[t][j + 3] = v3 / 4096.0f;
+            if (aligned_x) {
+                device const float4 *x4 = (device const float4 *)x;
+                for (uint j = 0; j < 4; ++j) {
+                    float4 v = x4[j];
+                    xsum[t] += ((v.x + v.y) + v.z) + v.w;
+                    xv[t][j * 4] = v.x;
+                    xv[t][j * 4 + 1] = v.y / 16.0f;
+                    xv[t][j * 4 + 2] = v.z / 256.0f;
+                    xv[t][j * 4 + 3] = v.w / 4096.0f;
+                }
+            } else {
+                for (uint j = 0; j < 16; j += 4) {
+                    float v0 = x[j], v1 = x[j + 1], v2 = x[j + 2], v3 = x[j + 3];
+                    xsum[t] += v0 + v1 + v2 + v3;
+                    xv[t][j] = v0;
+                    xv[t][j + 1] = v1 / 16.0f;
+                    xv[t][j + 2] = v2 / 256.0f;
+                    xv[t][j + 3] = v3 / 4096.0f;
+                }
             }
         }
         for (uint r = 0; r < R; ++r) {
             uint row = first + r;
             if (row >= p.m) continue;
-            ulong base = ulong(row) * row_words + seg * 2;
-            uint c0 = mk_word(wb, p.w, base), c1 = mk_word(wb, p.w, base + 1);
-            uint group = row * row_groups + seg / seg_group;
-            float scale = mk_load(sb, p.s, K ? 2u : p.sdtype, group), bias = mk_load(bb, p.b, K ? 2u : p.bdtype, group);
+            ushort4 hw = mk_q4_hwords(wb, p.w, ulong(row) * row_bytes + ulong(seg) * 8ul);
+            float scale, bias;
+            if (K) {
+                ulong group = ulong(row) * row_groups + (seg >> 2);
+                scale = mk_bf16_load(sb, p.s, even_s, group);
+                bias = mk_bf16_load(bb, p.b, even_b, group);
+            } else {
+                uint group = row * row_groups + seg / seg_group;
+                scale = mk_load(sb, p.s, p.sdtype, group);
+                bias = mk_load(bb, p.b, p.bdtype, group);
+            }
             for (uint t = 0; t < TT; ++t) {
                 if (!K && t0 + t >= p.rows) continue;
-                float dot = 0;
-                for (uint j = 0; j < 16; j += 4) {
-                    uint codes = j < 8 ? c0 : c1;
-                    uint hw = (j & 7u) < 4 ? codes : codes >> 16;
-                    dot += (xv[t][j] * float(hw & 0x000fu) +
-                            xv[t][j + 1] * float(hw & 0x00f0u) +
-                            xv[t][j + 2] * float(hw & 0x0f00u) +
-                            xv[t][j + 3] * float(hw & 0xf000u));
-                }
+                float dot = mk_q4_dot4(xv[t], hw);
                 acc[t][r] += scale * dot + xsum[t] * bias;
             }
         }

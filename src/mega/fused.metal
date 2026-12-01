@@ -30,6 +30,19 @@ inline float mk_q4_load(device const float *x, thread float *xv) {
     }
     return xsum;
 }
+inline float mk_q4_load_aligned(device const float *x, thread float *xv) {
+    device const float4 *x4 = (device const float4 *)x;
+    float xsum = 0;
+    for (uint j = 0; j < 4; ++j) {
+        float4 v = x4[j];
+        xsum += ((v.x + v.y) + v.z) + v.w;
+        xv[j * 4] = v.x;
+        xv[j * 4 + 1] = v.y / 16.0f;
+        xv[j * 4 + 2] = v.z / 256.0f;
+        xv[j * 4 + 3] = v.w / 4096.0f;
+    }
+    return xsum;
+}
 // The reference per-segment row contribution of mk_q4_tile.
 inline float mk_q4_dot(thread const float *xv, uint c0, uint c1) {
     float dot = 0;
@@ -61,25 +74,37 @@ inline void mk_multi_tile(device const uchar *wb, device float *arena, constant 
     constant MKMat &mat = x.mat[which];
     uint first = (local / tiles_t) * R, t0 = (local % tiles_t) * TT;
     const uint n = K ? K : p.n, group_size = K ? 64u : p.group;
-    uint row_words = n / 8, row_groups = n / group_size, seg_group = group_size / 16;
+    uint row_bytes = n / 2, row_groups = n / group_size, seg_group = group_size / 16;
+    bool aligned_x = ((p.x & 3u) == 0u) && ((p.xs & 3u) == 0u);
+    bool even_s = (mat.s & 1ul) == 0ul, even_b = (mat.b & 1ul) == 0ul;
     float acc[TT][R];
     for (uint t = 0; t < TT; ++t) for (uint r = 0; r < R; ++r) acc[t][r] = 0;
     for (uint seg = lane; seg < n / 16; seg += 32) {
         float xv[TT][16], xsum[TT];
         for (uint t = 0; t < TT; ++t) {
             xsum[t] = 0;
-            if (K || t0 + t < p.rows) xsum[t] = mk_q4_load(arena + p.x + (p.row0 + t0 + t) * p.xs + seg * 16, xv[t]);
+            if (K || t0 + t < p.rows) {
+                device const float *xp = arena + p.x + (p.row0 + t0 + t) * p.xs + seg * 16;
+                xsum[t] = aligned_x ? mk_q4_load_aligned(xp, xv[t]) : mk_q4_load(xp, xv[t]);
+            }
         }
         for (uint r = 0; r < R; ++r) {
             uint row = first + r;
             if (row >= mat.m) continue;
-            ulong base = ulong(row) * row_words + seg * 2;
-            uint c0 = mk_word(wb, mat.w, base), c1 = mk_word(wb, mat.w, base + 1);
-            uint group = row * row_groups + seg / seg_group;
-            float scale = mk_load(wb, mat.s, K ? 2u : mat.sdtype, group), bias = mk_load(wb, mat.b, K ? 2u : mat.bdtype, group);
+            ushort4 hw = mk_q4_hwords(wb, mat.w, ulong(row) * row_bytes + ulong(seg) * 8ul);
+            float scale, bias;
+            if (K) {
+                ulong group = ulong(row) * row_groups + (seg >> 2);
+                scale = mk_bf16_load(wb, mat.s, even_s, group);
+                bias = mk_bf16_load(wb, mat.b, even_b, group);
+            } else {
+                uint group = row * row_groups + seg / seg_group;
+                scale = mk_load(wb, mat.s, mat.sdtype, group);
+                bias = mk_load(wb, mat.b, mat.bdtype, group);
+            }
             for (uint t = 0; t < TT; ++t) {
                 if (!K && t0 + t >= p.rows) continue;
-                float dot = mk_q4_dot(xv[t], c0, c1);
+                float dot = mk_q4_dot4(xv[t], hw);
                 acc[t][r] += scale * dot + xsum[t] * bias;
             }
         }
@@ -114,29 +139,46 @@ inline void mk_glu_tile(device const uchar *wb, device float *arena, constant MK
     uint first = (simd / tiles_t) * R, t0 = (simd % tiles_t) * TT;
     if (first >= m0.m) return;
     const uint n = K ? K : p.n, group_size = K ? 64u : p.group;
-    uint row_words = n / 8, row_groups = n / group_size, seg_group = group_size / 16;
+    uint row_bytes = n / 2, row_groups = n / group_size, seg_group = group_size / 16;
+    bool aligned_x = ((p.x & 3u) == 0u) && ((p.xs & 3u) == 0u);
+    bool even_s0 = (m0.s & 1ul) == 0ul, even_b0 = (m0.b & 1ul) == 0ul;
+    bool even_s1 = (m1.s & 1ul) == 0ul, even_b1 = (m1.b & 1ul) == 0ul;
     float a0[TT][R], a1[TT][R];
     for (uint t = 0; t < TT; ++t) for (uint r = 0; r < R; ++r) { a0[t][r] = 0; a1[t][r] = 0; }
     for (uint seg = lane; seg < n / 16; seg += 32) {
         float xv[TT][16], xsum[TT];
         for (uint t = 0; t < TT; ++t) {
             xsum[t] = 0;
-            if (K || t0 + t < p.rows) xsum[t] = mk_q4_load(arena + p.x + (p.row0 + t0 + t) * p.xs + seg * 16, xv[t]);
+            if (K || t0 + t < p.rows) {
+                device const float *xp = arena + p.x + (p.row0 + t0 + t) * p.xs + seg * 16;
+                xsum[t] = aligned_x ? mk_q4_load_aligned(xp, xv[t]) : mk_q4_load(xp, xv[t]);
+            }
         }
         for (uint r = 0; r < R; ++r) {
             uint row = first + r;
             if (row >= m0.m) continue;
-            ulong base = ulong(row) * row_words + seg * 2;
-            uint g0 = mk_word(wb, m0.w, base), g1 = mk_word(wb, m0.w, base + 1);
-            uint u0 = mk_word(wb, m1.w, base), u1 = mk_word(wb, m1.w, base + 1);
-            uint group = row * row_groups + seg / seg_group;
-            float s0 = mk_load(wb, m0.s, K ? 2u : m0.sdtype, group), b0 = mk_load(wb, m0.b, K ? 2u : m0.bdtype, group);
-            float s1 = mk_load(wb, m1.s, K ? 2u : m1.sdtype, group), b1 = mk_load(wb, m1.b, K ? 2u : m1.bdtype, group);
+            ulong seg_off = ulong(row) * row_bytes + ulong(seg) * 8ul;
+            ushort4 hg = mk_q4_hwords(wb, m0.w, seg_off);
+            ushort4 hu = mk_q4_hwords(wb, m1.w, seg_off);
+            float s0, b0, s1, b1;
+            if (K) {
+                ulong group = ulong(row) * row_groups + (seg >> 2);
+                s0 = mk_bf16_load(wb, m0.s, even_s0, group);
+                b0 = mk_bf16_load(wb, m0.b, even_b0, group);
+                s1 = mk_bf16_load(wb, m1.s, even_s1, group);
+                b1 = mk_bf16_load(wb, m1.b, even_b1, group);
+            } else {
+                uint group = row * row_groups + seg / seg_group;
+                s0 = mk_load(wb, m0.s, m0.sdtype, group);
+                b0 = mk_load(wb, m0.b, m0.bdtype, group);
+                s1 = mk_load(wb, m1.s, m1.sdtype, group);
+                b1 = mk_load(wb, m1.b, m1.bdtype, group);
+            }
             for (uint t = 0; t < TT; ++t) {
                 if (!K && t0 + t >= p.rows) continue;
-                float d0 = mk_q4_dot(xv[t], g0, g1);
+                float d0 = mk_q4_dot4(xv[t], hg);
                 a0[t][r] += s0 * d0 + xsum[t] * b0;
-                float d1 = mk_q4_dot(xv[t], u0, u1);
+                float d1 = mk_q4_dot4(xv[t], hu);
                 a1[t][r] += s1 * d1 + xsum[t] * b1;
             }
         }
@@ -168,6 +210,10 @@ kernel void mk_multi_q4_static_2048(device const uchar *w [[buffer(0)]], device 
 kernel void mk_glu_q4_static_2048(device const uchar *w [[buffer(0)]], device float *arena [[buffer(1)]],
         constant MKX &x [[buffer(8)]], uint i [[thread_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
     mk_glu_tile<2, 1, 2048>(w, arena, x, i / 32, lane);
+}
+kernel void mk_glu_q4_static_2048_r1(device const uchar *w [[buffer(0)]], device float *arena [[buffer(1)]],
+        constant MKX &x [[buffer(8)]], uint i [[thread_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+    mk_glu_tile<1, 1, 2048>(w, arena, x, i / 32, lane);
 }
 
 // ---- sandwich residual: r = r (+) norm(y) * w0; out = norm(r) * w1 --------------
@@ -264,14 +310,19 @@ kernel void mk_gated_conv(device float *ring [[buffer(0)]], device const uchar *
     if (c >= p.n) return;
     for (uint r = 0; r < p.rows; ++r) {
         uint row = p.row0 + r;
-        long position = long(p.pos) + row;
+        uint position = p.pos + row;
         float a = mk_act(arena[p.x + row * p.xs + c], p.act_a & 3u);
         float b = mk_act(arena[p.y + row * p.ys + c], (p.act_a >> 2) & 3u);
-        ring[ulong((p.pos + row) % p.capacity) * p.n + c] = a * b;
+        ring[ulong(position % p.capacity) * p.n + c] = a * b;
+        uint skip = position + 1u >= p.taps ? 0u : p.taps - 1u - position;
+        uint slot = skip == 0u ? (position + 1u - p.taps) % p.capacity : 0u;
         float acc = 0;
         for (uint k = 0; k < p.taps; ++k) {
-            long q = position - long(p.taps) + 1 + k;
-            float u = q < 0 ? 0.0f : ring[ulong(q % p.capacity) * p.n + c];
+            float u = 0.0f;
+            if (k >= skip) {
+                u = ring[ulong(slot) * p.n + c];
+                slot = (slot + 1u == p.capacity) ? 0u : slot + 1u;
+            }
             acc += mk_load(w, p.w, p.dtype, ulong(c) * p.taps + k) * u;
         }
         float other = arena[p.z + row * p.zs + c];

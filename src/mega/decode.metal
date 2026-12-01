@@ -71,30 +71,104 @@ MK_DEC_SCORES_KERNEL(mk_dec_scores_linear_e4_g4, 4, 4, true)
 // ---- attention prep (knob fuse_attn_prep): q/k per-head RMSNorm, both ropes, K/V stores ----
 // Replaces rmsnorm(q), rmsnorm(k), rope(q), rope(k), store(k), store(v): one
 // threadgroup of mk_norm_threads(dim) threads per (row, unit), unit = a query
-// head, a key head or a value head. Norms use mk_inv_rms with the reference
-// threadgroup size and write in place exactly as mk_rmsnorm; after a device
-// barrier the same threadgroup applies mk_rope's per-pair arithmetic; key heads
-// are then copied to their cache slot, value heads copied directly (mk_store).
-// p.x/xs = q, p.y/ys = k, p.z/zs = v views; p.heads/kv_heads/dim/rot; p.w/dtype and
-// p.s/sdtype = q and k norm weights (buffers 0 and 1); p.n = table offset (words);
-// p.capacity = K/V cache rows; p.eps; p.flags MK_FAST_TRIG.
-kernel void mk_dec_attn_prep(device const uchar *wq [[buffer(0)]], device const uchar *wk [[buffer(1)]],
-                             device float *arena [[buffer(2)]], device const float *tables [[buffer(3)]],
-                             device float *K [[buffer(4)]], device float *V [[buffer(5)]], constant MK &p [[buffer(8)]],
-                             uint tgid [[threadgroup_position_in_grid]], uint lid [[thread_position_in_threadgroup]],
-                             uint tg [[threads_per_threadgroup]], uint simd [[simdgroup_index_in_threadgroup]],
-                             uint lane [[thread_index_in_simdgroup]]) {
-    threadgroup float partial[33];
+// head, a key head or a value head. For dim=128, tg=32 (1 SIMD) and power-of-2
+// rotary width (32/64/128), holds all 4 words per lane in registers, performs
+// RMSNorm + RoPE via simd_sum/simd_shuffle_xor with zero threadgroup/device
+// barriers, and optionally writes BF16 K/V mirrors (mk_dec_attn_prep_bf16).
+template <bool PACK_BF16>
+inline void mk_dec_attn_prep_impl(device const uchar *wq, device const uchar *wk,
+                                  device float *arena, device const float *tables,
+                                  device float *K, device float *V,
+                                  device bfloat *K16, device bfloat *V16, constant MK &p,
+                                  uint tgid, uint lid, uint tg, uint simd, uint lane,
+                                  threadgroup float *partial) {
     uint units = p.heads + 2 * p.kv_heads;
     uint r = tgid / units, u = tgid % units;
     if (r >= p.rows) return;
     uint row = p.row0 + r;
     uint slot = (p.pos + row) % p.capacity;
     uint kvw = p.kv_heads * p.dim;
+    if (p.dim == 128u && tg == 32u && (p.rot == 128u || p.rot == 64u || p.rot == 32u)) {
+        if (u >= p.heads + p.kv_heads) {
+            uint vh = u - p.heads - p.kv_heads;
+            ulong voff = ulong(p.z) + ulong(row) * p.zs + ulong(vh) * 128u;
+            device const float *v = arena + voff;
+            float4 v4 = ((voff & 3u) == 0u) ? ((device const float4 *)v)[lane]
+                      : float4(v[lane * 4u], v[lane * 4u + 1u], v[lane * 4u + 2u], v[lane * 4u + 3u]);
+            ulong kidx = ulong(slot) * kvw + ulong(vh) * 128u + lane * 4u;
+            *(device float4 *)(V + kidx) = v4;
+            if (PACK_BF16) *(device bfloat4 *)(V16 + kidx) = bfloat4(v4);
+            return;
+        }
+        bool is_q = u < p.heads;
+        uint h = is_q ? u : u - p.heads;
+        ulong xoff = ulong(is_q ? p.x + row * p.xs : p.y + row * p.ys) + ulong(h) * 128u;
+        device float *x = arena + xoff;
+        device const uchar *w = is_q ? wq : wk;
+        ulong woff = is_q ? p.w : p.s;
+        uint wdt = is_q ? p.dtype : p.sdtype;
+        bool aligned_x = (xoff & 3u) == 0u;
+        float v[4];
+        if (aligned_x) {
+            float4 x4 = ((device const float4 *)x)[lane];
+            v[0] = x4.x; v[1] = x4.y; v[2] = x4.z; v[3] = x4.w;
+        } else {
+            uint base = lane * 4u;
+            v[0] = x[base]; v[1] = x[base + 1u]; v[2] = x[base + 2u]; v[3] = x[base + 3u];
+        }
+        float acc = 0.0f;
+        for (uint j = 0; j < 4u; ++j) acc += v[j] * v[j];
+        float inv = metal::precise::rsqrt(simd_sum(acc) / 128.0f + p.eps);
+        float wt[4];
+        if (wdt == 2u && (woff & 1u) == 0u) {
+            ushort4 wh = ushort4(*(device const packed_ushort4 *)(w + woff + ulong(lane) * 8ul));
+            wt[0] = as_type<float>(uint(wh.x) << 16);
+            wt[1] = as_type<float>(uint(wh.y) << 16);
+            wt[2] = as_type<float>(uint(wh.z) << 16);
+            wt[3] = as_type<float>(uint(wh.w) << 16);
+        } else {
+            uint base = lane * 4u;
+            for (uint j = 0; j < 4u; ++j) wt[j] = mk_load(w, woff, wdt, base + j);
+        }
+        for (uint j = 0; j < 4u; ++j) v[j] = wt[j] * (v[j] * inv);
+        uint half_lanes = p.rot / 8u;
+        float partner[4];
+        for (uint j = 0; j < 4u; ++j) partner[j] = simd_shuffle_xor(v[j], ushort(half_lanes));
+        if (lane < 2u * half_lanes) {
+            bool hi = lane >= half_lanes;
+            uint j0 = (hi ? (lane - half_lanes) : lane) * 4u;
+            for (uint j = 0; j < 4u; ++j) {
+                float theta = float(p.pos + row) * tables[p.n + j0 + j];
+                float c, s;
+                if (p.flags & MK_FAST_TRIG) { c = metal::fast::cos(theta); s = metal::fast::sin(theta); }
+                else { c = metal::precise::cos(theta); s = metal::precise::sin(theta); }
+                float a = hi ? partner[j] : v[j];
+                float b = hi ? v[j] : partner[j];
+                v[j] = hi ? (a * s + b * c) : (a * c - b * s);
+            }
+        }
+        float4 vo(v[0], v[1], v[2], v[3]);
+        if (aligned_x) ((device float4 *)x)[lane] = vo;
+        else {
+            uint base = lane * 4u;
+            x[base] = v[0]; x[base + 1u] = v[1]; x[base + 2u] = v[2]; x[base + 3u] = v[3];
+        }
+        if (!is_q) {
+            ulong kidx = ulong(slot) * kvw + ulong(h) * 128u + lane * 4u;
+            *(device float4 *)(K + kidx) = vo;
+            if (PACK_BF16) *(device bfloat4 *)(K16 + kidx) = bfloat4(vo);
+        }
+        return;
+    }
     if (u >= p.heads + p.kv_heads) {
         uint vh = u - p.heads - p.kv_heads;
         device const float *v = arena + p.z + row * p.zs + vh * p.dim;
-        for (uint c = lid; c < p.dim; c += tg) V[ulong(slot) * kvw + vh * p.dim + c] = v[c];
+        for (uint c = lid; c < p.dim; c += tg) {
+            float val = v[c];
+            ulong kidx = ulong(slot) * kvw + vh * p.dim + c;
+            V[kidx] = val;
+            if (PACK_BF16) V16[kidx] = bfloat(val);
+        }
         return;
     }
     bool is_q = u < p.heads;
@@ -122,7 +196,31 @@ kernel void mk_dec_attn_prep(device const uchar *wq [[buffer(0)]], device const 
     }
     if (is_q) return;
     threadgroup_barrier(mem_flags::mem_device);
-    for (uint c = lid; c < p.dim; c += tg) K[ulong(slot) * kvw + h * p.dim + c] = x[c];
+    for (uint c = lid; c < p.dim; c += tg) {
+        float val = x[c];
+        ulong kidx = ulong(slot) * kvw + h * p.dim + c;
+        K[kidx] = val;
+        if (PACK_BF16) K16[kidx] = bfloat(val);
+    }
+}
+kernel void mk_dec_attn_prep(device const uchar *wq [[buffer(0)]], device const uchar *wk [[buffer(1)]],
+                             device float *arena [[buffer(2)]], device const float *tables [[buffer(3)]],
+                             device float *K [[buffer(4)]], device float *V [[buffer(5)]], constant MK &p [[buffer(8)]],
+                             uint tgid [[threadgroup_position_in_grid]], uint lid [[thread_position_in_threadgroup]],
+                             uint tg [[threads_per_threadgroup]], uint simd [[simdgroup_index_in_threadgroup]],
+                             uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup float partial[33];
+    mk_dec_attn_prep_impl<false>(wq, wk, arena, tables, K, V, nullptr, nullptr, p, tgid, lid, tg, simd, lane, partial);
+}
+kernel void mk_dec_attn_prep_bf16(device const uchar *wq [[buffer(0)]], device const uchar *wk [[buffer(1)]],
+                                  device float *arena [[buffer(2)]], device const float *tables [[buffer(3)]],
+                                  device float *K [[buffer(4)]], device float *V [[buffer(5)]],
+                                  device bfloat *K16 [[buffer(6)]], device bfloat *V16 [[buffer(7)]],
+                                  constant MK &p [[buffer(8)]], uint tgid [[threadgroup_position_in_grid]],
+                                  uint lid [[thread_position_in_threadgroup]], uint tg [[threads_per_threadgroup]],
+                                  uint simd [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup float partial[33];
+    mk_dec_attn_prep_impl<true>(wq, wk, arena, tables, K, V, K16, V16, p, tgid, lid, tg, simd, lane, partial);
 }
 
 // ---- two-stage argmax (knob decode_argmax = 1) ----------------------------------
