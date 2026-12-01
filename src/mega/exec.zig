@@ -2761,8 +2761,8 @@ pub const Engine = struct {
                     return;
                 }
                 if (rows >= 64 and self.knobs.mlx_bf16_qmm and lfmQmmApplies(w, &p)) {
-                    const tgs = ((@as(usize, p.m) + 31) / 32) * ((@as(usize, rows) + 63) / 64);
-                    try gpu.dispatch(self.ctx, "mk_lfm_qmm_bf16_g64", &.{ qb[0], qb[1], qb[2], self.arena }, &p, tgs * 128, 128);
+                    const tgs = ((@as(usize, p.m) + 15) / 16) * ((@as(usize, rows) + 63) / 64);
+                    try gpu.dispatch(self.ctx, "mk_lfm_qmm_bf16_g64", &.{ qb[0], qb[1], qb[2], self.arena }, &p, tgs * 64, 64);
                     self.prepWritten(l.out);
                     self.x2Written(l.out);
                     return;
@@ -5712,6 +5712,13 @@ fn encodeMlxAttention(self: *Engine, a: @FieldType(ir.Op, "attention"), gate: ?@
     p.window = a.window;
     p.scale = a.scale;
     p.capacity = self.program.states[a.keys].capacity(self.batch, self.context);
+    if (self.knobs.mlx_bf16_qmm and self.knobs.mlx_attention2 and mlx2AttentionApplies(&p) and a.dim == 128) {
+        if (self.kv_half) |kh| if (kh[a.keys] != null and kh[a.values] != null) {
+            const tgs = @as(usize, (p.rows + 31) / 32) * p.heads;
+            try gpu.dispatch(self.ctx, if (gate != null) "mk_lfm_attention_bf16_gated" else "mk_lfm_attention_bf16", &.{ self.arena, kh[a.keys].?, kh[a.values].? }, &p, tgs * 128, 128);
+            return true;
+        };
+    }
     // c2-prefill-mlx (knob mlx_attention2): the same arithmetic, rescheduled.
     if (self.knobs.mlx_attention2 and mlx2AttentionApplies(&p)) {
         try mlx2Attention(self.ctx, self.arena, self.caches[a.keys].?, self.caches[a.values].?, &p, gate != null);
@@ -5832,9 +5839,9 @@ fn encodeLfmMulti(self: *Engine, lin: []const ir.Op, row0: u32, rows: u32) !bool
             @intFromPtr(q.biases.handle) != @intFromPtr(w0.buffer.handle)) return false;
         if (l.x.state != l0.x.state or l.x.col != l0.x.col or l.x.width != l0.x.width) return false;
         x.mat[k] = mat(self, w, l.out);
-        tgs += @as(usize, (l.out.width + 31) / 32) * ((rows + 63) / 64);
+        tgs += @as(usize, (l.out.width + 15) / 16) * ((rows + 63) / 64);
     }
-    try gpu.dispatch(self.ctx, "mk_lfm_multi_bf16_g64", &.{ w0.buffer, self.arena }, &x, tgs * 128, 128);
+    try gpu.dispatch(self.ctx, "mk_lfm_multi_bf16_g64", &.{ w0.buffer, self.arena }, &x, tgs * 64, 64);
     for (lin) |op| {
         self.prepWritten(op.linear.out);
         self.x2Written(op.linear.out);

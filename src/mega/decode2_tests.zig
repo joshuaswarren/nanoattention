@@ -533,7 +533,7 @@ test "lfm_fast: BF16 MMA prefill kernels match mk_mlx2 within BF16 tolerance (ra
     var pq: gpu.Params = .{ .w = 2, .s = 2 + wb0, .b = 2 + wb0 + sb0, .rows = M, .x = 0, .xs = xs, .y = y_qmm_ref, .ys = yn0, .n = K, .m = n0, .bits = 4, .group = group, .sdtype = 2, .bdtype = 2 };
     try gpu.dispatch(ctx, "mk_mlx2_qmm_bf16_g64", &.{ wbuf, wbuf, wbuf, arena }, &pq, ((n0 + 15) / 16) * ((M + 63) / 64) * 64, 64);
     pq.y = y_qmm_new;
-    try gpu.dispatch(ctx, "mk_lfm_qmm_bf16_g64", &.{ wbuf, wbuf, wbuf, arena }, &pq, ((n0 + 31) / 32) * ((M + 63) / 64) * 128, 128);
+    try gpu.dispatch(ctx, "mk_lfm_qmm_bf16_g64", &.{ wbuf, wbuf, wbuf, arena }, &pq, ((n0 + 15) / 16) * ((M + 63) / 64) * 64, 64);
 
     var xm: gpu.ParamsX = .{ .p = .{ .rows = M, .x = 0, .xs = xs, .n = K, .group = group }, .count = 2 };
     xm.mat[0] = .{ .w = 2, .s = 2 + wb0, .b = 2 + wb0 + sb0, .m = n0, .y = y_multi_a_ref, .ys = yn0, .sdtype = 2, .bdtype = 2 };
@@ -542,8 +542,7 @@ test "lfm_fast: BF16 MMA prefill kernels match mk_mlx2 within BF16 tolerance (ra
     try gpu.dispatch(ctx, "mk_mlx2_multi_bf16_g64", &.{ wbuf, arena }, &xm, tgs_mlx * 64, 64);
     xm.mat[0].y = y_multi_a_new;
     xm.mat[1].y = y_multi_b_new;
-    const tgs_lfm = (((n0 + 31) / 32) + ((n1 + 31) / 32)) * ((M + 63) / 64);
-    try gpu.dispatch(ctx, "mk_lfm_multi_bf16_g64", &.{ wbuf, arena }, &xm, tgs_lfm * 128, 128);
+    try gpu.dispatch(ctx, "mk_lfm_multi_bf16_g64", &.{ wbuf, arena }, &xm, tgs_mlx * 64, 64);
 
     var xg: gpu.ParamsX = .{ .p = .{ .rows = M, .x = 0, .xs = xs, .y = y_glu_ref, .ys = yn1, .n = K, .group = group }, .count = 2, .act_a = 1, .act_b = 0, .kind = 1 };
     xg.mat[0] = .{ .w = off1, .s = off1 + wb1, .b = off1 + wb1 + sb1, .m = n1, .sdtype = 2, .bdtype = 2 };
@@ -631,6 +630,89 @@ test "lfm_fast: mk_lfm_conv_inproj_2048 matches mk_linear_q4_r2_t1 + mk_gated_co
                 for (ring_ref.floats()[slot..][0..h], ring_new.floats()[slot..][0..h]) |ev, av| try closeVal(ev, av, 2e-4 * @max(@as(f32, 1.0), @abs(ev)));
                 for (af[y_ref_off..][0..h], af[y_new_off..][0..h]) |ev, av| try closeVal(ev, av, 2e-4 * @max(@as(f32, 1.0), @abs(ev)));
             }
+        }
+    }
+}
+
+test "lfm_fast: mk_lfm_attention_bf16[_gated] matches mk_mlx2_attention[_gated]" {
+    const ctx = try gpu.open();
+    defer ctx.deinit();
+    var prng = std.Random.DefaultPrng.init(6789);
+    const r = prng.random();
+    const heads: u32 = 16;
+    const kvh: u32 = 4;
+    const dim: u32 = 128;
+    const kw = kvh * dim;
+    const qw = heads * dim;
+    const rows: u32 = 67;
+
+    const Case = struct { pos: u32, window: u32, capacity: u32, gated: bool };
+    for ([_]Case{
+        .{ .pos = 0, .window = 0, .capacity = 128, .gated = false },
+        .{ .pos = 0, .window = 0, .capacity = 128, .gated = true },
+        .{ .pos = 20, .window = 32, .capacity = 48, .gated = true },
+        .{ .pos = 40, .window = 32, .capacity = 48, .gated = true },
+    }) |cs| {
+        const k32 = try ctx.alloc(cs.capacity * kw);
+        defer k32.deinit();
+        const v32 = try ctx.alloc(cs.capacity * kw);
+        defer v32.deinit();
+        const k16 = try ctx.alloc((cs.capacity * kw + 1) / 2);
+        defer k16.deinit();
+        const v16 = try ctx.alloc((cs.capacity * kw + 1) / 2);
+        defer v16.deinit();
+
+        const k16_u16 = std.mem.bytesAsSlice(u16, std.mem.sliceAsBytes(k16.floats()));
+        const v16_u16 = std.mem.bytesAsSlice(u16, std.mem.sliceAsBytes(v16.floats()));
+        for (0 .. cs.pos + rows) |tok| {
+            const slot = (tok % cs.capacity) * kw;
+            for (0..kw) |c| {
+                const kf = r.floatNorm(f32) * 0.35;
+                const vf = r.floatNorm(f32) * 0.35;
+                k32.floats()[slot + c] = kf;
+                v32.floats()[slot + c] = vf;
+                k16_u16[slot + c] = toBf16U16(kf);
+                v16_u16[slot + c] = toBf16U16(vf);
+            }
+        }
+
+        const q_off: u32 = 0;
+        const g_off: u32 = rows * qw;
+        const o_ref_off: u32 = g_off + rows * heads;
+        const o_new_off: u32 = o_ref_off + rows * qw;
+        const arena = try ctx.alloc(o_new_off + rows * qw);
+        defer arena.deinit();
+        const af = arena.floats();
+        for (af[q_off..][0 .. rows * qw]) |*v| v.* = r.floatNorm(f32) * 0.35;
+        for (af[g_off..][0 .. rows * heads]) |*v| v.* = r.floatNorm(f32) * 0.5;
+
+        var pr: gpu.Params = .{
+            .rows = rows,
+            .row0 = 0,
+            .pos = cs.pos,
+            .x = q_off,
+            .xs = qw,
+            .y = o_ref_off,
+            .ys = qw,
+            .z = g_off,
+            .zs = heads,
+            .act_b = 2,
+            .heads = heads,
+            .kv_heads = kvh,
+            .dim = dim,
+            .window = cs.window,
+            .capacity = cs.capacity,
+            .scale = 1.0 / @sqrt(@as(f32, dim)),
+        };
+        const tgs = ((rows + 31) / 32) * heads;
+        try gpu.dispatch(ctx, if (cs.gated) "mk_mlx2_attention_gated" else "mk_mlx2_attention", &.{ arena, k32, v32 }, &pr, tgs * 128, 128);
+        pr.y = o_new_off;
+        try gpu.dispatch(ctx, if (cs.gated) "mk_lfm_attention_bf16_gated" else "mk_lfm_attention_bf16", &.{ arena, k16, v16 }, &pr, tgs * 128, 128);
+        try ctx.finish();
+
+        for (af[o_ref_off..][0 .. rows * qw], af[o_new_off..][0 .. rows * qw]) |ev, av| {
+            try testing.expect(!std.math.isNan(av) and !std.math.isInf(av));
+            try closeVal(ev, av, 3e-2 * @max(@as(f32, 1.0), @abs(ev)));
         }
     }
 }
