@@ -43,6 +43,6 @@ For a text prompt, the repository includes `tools/chat.py --nano /path/to/nano C
 - [Inkling evaluation results](benchmarks/inkling-eval-v034.md), [Liquid AI benchmarks](benchmarks/liquid-attention.md), and [Flint benchmarks](benchmarks/README.md)
 - [Lean proofs](proofs/README.md) for scheduling, indexing, and kernel launch geometry
 
-To link the engines into a Zig app, the package exports two modules: `parakeet` ([guide](docs/PARAKEET.md)) and `nano` ([guide](docs/API.md)).
+To link the engines into a Zig app, the package exports three modules: `parakeet` ([guide](docs/PARAKEET.md)), `nano` ([guide](docs/API.md)) and `voice`, which tells speakers apart ([guide](docs/VOICE.md)).
 
 Original code is [MIT licensed](LICENSE). Adapted components and model weights retain their upstream licenses. See the [third-party notices](THIRD_PARTY_NOTICES.md) and [source provenance](PROVENANCE.md).
