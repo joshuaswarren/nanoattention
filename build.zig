@@ -196,6 +196,26 @@ pub fn build(b: *std.Build) void {
     // Its own tests only: the engine's, in the files it imports, are test-mega's.
     const api_tests = b.addTest(.{ .root_module = nano_api, .filters = &.{"api.test."} });
     b.step("test-api", "Run the app-facing language API's tests (NANO_TEST_MODEL=CHECKPOINT for a real one)").dependOn(&b.addRunArtifact(api_tests).step);
+    // And whose voice a clip is: `.module("voice")` is src/voice/voice.zig, a
+    // speaker-embedding network on the host (its convolutions through Accelerate).
+    const voice = b.addModule("voice", .{
+        .root_source_file = b.path("src/voice/voice.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .imports = &.{.{ .name = "weights", .module = shared }},
+    });
+    voice.linkFramework("Accelerate", .{});
+    const voice_cli = b.addExecutable(.{ .name = "voice", .root_module = b.createModule(.{
+        .root_source_file = b.path("src/voice/main.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .imports = &.{ .{ .name = "voice", .module = voice }, .{ .name = "parakeet", .module = parakeet_lib } },
+    }) });
+    b.step("voice", "Build only zig-out/bin/voice").dependOn(&b.addInstallArtifact(voice_cli, .{}).step);
+    const voice_tests = b.addTest(.{ .root_module = voice });
+    b.step("test-voice", "Run the speaker-embedding engine's tests (VOICE_TEST_ONNX and VOICE_TEST_REF for the real network)").dependOn(&b.addRunArtifact(voice_tests).step);
     const parakeet = b.addExecutable(.{ .name = "parakeet", .root_module = parakeet_module });
     b.installArtifact(parakeet);
     b.step("parakeet", "Build only zig-out/bin/parakeet").dependOn(&b.addInstallArtifact(parakeet, .{}).step);
