@@ -11,6 +11,7 @@ const inkling_vision = @import("inkling_vision.zig");
 const dflash2 = @import("dflash2.zig");
 const session_mod = @import("session.zig");
 const io = @import("io.zig");
+const presets = @import("presets.zig");
 const Knobs = @import("knobs.zig").Knobs;
 const metal = @import("weights").metal;
 
@@ -18,10 +19,6 @@ pub const std_options_debug_threaded_io: ?*std.Io.Threaded = if (builtin.os.tag 
 pub const std_options_debug_io: std.Io = if (builtin.os.tag == .ios) io.ios_debug_io else std.Io.Threaded.global_single_threaded.io();
 
 const version_str: [*:0]const u8 = "0.3.6.1";
-const lfm_ios_preset = @embedFile("presets/lfm-ios.json");
-const exact_preset = @embedFile("presets/exact.json");
-const mlx_preset = @embedFile("presets/mlx-prefill.json");
-const inkling_preset = @embedFile("presets/inkling.json");
 
 threadlocal var last_error_buf: [2048]u8 = @splat(0);
 
@@ -93,20 +90,12 @@ fn selectKnobs(a: std.mem.Allocator, dir: []const u8, config: ?*const NanoConfig
         if (std.fs.path.join(a, &.{ dir, "config.json" })) |cfg_path| {
             if (loader.readFile(a, cfg_path)) |cfg_bytes| {
                 if (exec.modelType(a, cfg_bytes)) |mt| {
-                    if (std.mem.eql(u8, mt, "inkling2_loop")) preset_name = "inkling";
+                    preset_name = presets.defaultNameForModel(mt);
                 } else |_| {}
             } else |_| {}
         } else |_| {}
     }
-    const json_bytes: []const u8 = if (std.mem.eql(u8, preset_name, "lfm-ios"))
-        lfm_ios_preset
-    else if (std.mem.eql(u8, preset_name, "exact"))
-        exact_preset
-    else if (std.mem.eql(u8, preset_name, "mlx-prefill"))
-        mlx_preset
-    else if (std.mem.eql(u8, preset_name, "inkling"))
-        inkling_preset
-    else if (preset_name.len > 0 and preset_name[0] == '{')
+    const json_bytes: []const u8 = presets.byName(preset_name) orelse if (preset_name.len > 0 and preset_name[0] == '{')
         preset_name
     else {
         setErrorFmt("unknown preset \"{s}\"", .{preset_name});

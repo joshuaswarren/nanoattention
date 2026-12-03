@@ -13,11 +13,13 @@ const io = @import("io.zig"); // decode climb 2
 // climb 2, exact prefill
 const exact2 = @import("exact2.zig");
 const inkling_plan = @import("inkling_plan.zig");
+const packed_weights = @import("packed.zig");
 
 pub fn bindWeight(store: *const weights.Store, spec: ir.Weight) !weights.Weight {
     if (spec.raw_dtype) |dtype| {
         const raw_dtype: weights.st.DType = switch (dtype) {
             .u8 => .u8,
+            .u32 => .u32,
             .f8_e4m3 => .f8_e4m3,
             .f32 => .f32,
         };
@@ -258,6 +260,9 @@ pub const Engine = struct {
     x2att_stride: u32 = 0,
     x2att_rows: u32 = 0,
     expert_tiles: ?[2]metal.Buffer = null,
+    /// Unit-element buffer holding `packed_weights.mlx_nvfp4_scale` (2688.0) when
+    /// running MLX NVFP4 experts whose `global_scale` absorbs outer_scale_denominator.
+    nvfp4_mlx_denom: ?metal.Buffer = null,
     relative_parts: ?metal.Buffer = null,
     /// knobs.relative_stripes: per state, the 16-bit mirror of a K or V cache the
     /// striped attention reads (written with every store), and its stripe records.
@@ -484,9 +489,11 @@ pub const Engine = struct {
                 },
                 else => {},
             };
-            const padded = (max_segs + 31) / 32 * 512;
-            prep_xsum = std.math.cast(u32, @as(usize, batch) * padded) orelse return error.ArenaTooLarge;
-            prep = try ctx.alloc(@max(@as(usize, batch) * (padded + max_segs), 1));
+            if (max_segs > 0) {
+                const padded = (max_segs + 31) / 32 * 512;
+                prep_xsum = std.math.cast(u32, @as(usize, batch) * padded) orelse return error.ArenaTooLarge;
+                prep = try ctx.alloc(@max(@as(usize, batch) * (padded + max_segs), 1));
+            }
         }
         errdefer if (prep) |b| b.deinit();
         // decode search: scores scratch for split decode attention (largest visible span x heads).
@@ -522,14 +529,14 @@ pub const Engine = struct {
         // climb 2, exact prefill: room for the widest q4 linear input.
         var x2prep: ?metal.Buffer = null;
         if (knobs.x2_linear) {
-            var max_n: u32 = 16;
+            var max_n: u32 = 0;
             for (program.ops) |op| switch (op) {
                 .linear => |l| if (q4Fast(bound[l.w], l.x.width)) {
                     max_n = @max(max_n, l.x.width);
                 },
                 else => {},
             };
-            x2prep = try ctx.alloc(exact2.prepLayout(batch, max_n).words);
+            if (max_n > 0) x2prep = try ctx.alloc(exact2.prepLayout(batch, max_n).words);
         }
         errdefer if (x2prep) |b| b.deinit();
         var x2att: ?[3]metal.Buffer = null;
@@ -894,6 +901,21 @@ pub const Engine = struct {
                 }
             }
         }
+        var nvfp4_mlx_denom: ?metal.Buffer = null;
+        errdefer if (nvfp4_mlx_denom) |b| b.deinit();
+        for (program.ops) |op| {
+            const need = switch (op) {
+                .expert_gate_up => |e| e.bank.amax != null and e.bank.denominator == null,
+                .expert_down => |e| e.bank.amax != null and e.bank.denominator == null,
+                else => false,
+            };
+            if (need) {
+                const buf = try ctx.alloc(1);
+                buf.floats()[0] = packed_weights.mlx_nvfp4_scale;
+                nvfp4_mlx_denom = buf;
+                break;
+            }
+        }
         return .{
             .gpa = gpa,
             .program = program,
@@ -929,6 +951,7 @@ pub const Engine = struct {
             .x2att_stride = x2att_stride,
             .x2att_rows = x2att_rows,
             .expert_tiles = expert_tiles,
+            .nvfp4_mlx_denom = nvfp4_mlx_denom,
             .relative_parts = relative_parts,
             .relative_half = relative_half,
             .stripe_parts = stripe_parts,
@@ -984,6 +1007,7 @@ pub const Engine = struct {
         if (self.x2prep) |b| b.deinit();
         if (self.x2att) |bs| for (bs) |b| b.deinit();
         if (self.expert_tiles) |bs| for (bs) |b| b.deinit();
+        if (self.nvfp4_mlx_denom) |b| b.deinit();
         if (self.relative_parts) |b| b.deinit();
         if (self.relative_half) |hs| {
             for (hs) |h| if (h) |b| b.deinit();
@@ -1863,12 +1887,17 @@ pub const Engine = struct {
         var denominator = w.buffer;
         if (bank.amax) |id| {
             const a = self.bound[id];
-            const d = self.bound[bank.denominator.?]; // validated by IR
             p.nvfp4 = 1;
             p.amax = a.tensor.offset;
-            p.denominator = d.tensor.offset;
             amax = a.buffer;
-            denominator = d.buffer;
+            if (bank.denominator) |did| {
+                const d = self.bound[did];
+                p.denominator = d.tensor.offset;
+                denominator = d.buffer;
+            } else {
+                p.denominator = 0;
+                denominator = self.nvfp4_mlx_denom.?;
+            }
         }
         const buffers = &.{ self.arena, w.buffer, scales.buffer, amax, denominator };
         const down = std.mem.eql(u8, kernel, "mk_expert_down");
@@ -4987,11 +5016,32 @@ pub fn q4Fast(w: weights.Weight, cols: u32) bool {
 }
 
 /// Group size from config.json's MLX "quantization" object (0 = unquantized).
+/// For mixed-quantization configs where top-level `mode` is non-affine (e.g.
+/// "nvfp4"), scan per-tensor overrides for an `"affine"` entry's `group_size`.
 pub fn quantGroup(a: std.mem.Allocator, config_bytes: []const u8) !u32 {
     const parsed = try std.json.parseFromSliceLeaky(std.json.Value, a, config_bytes, .{});
     if (parsed != .object) return error.InvalidConfig;
     const q = parsed.object.get("quantization") orelse return 0;
     if (q != .object) return error.InvalidConfig;
+    if (q.object.get("mode")) |m| {
+        if (m != .string) return error.InvalidConfig;
+        if (!std.mem.eql(u8, m.string, "affine")) {
+            var it = q.object.iterator();
+            while (it.next()) |entry| {
+                if (entry.value_ptr.* != .object) continue;
+                const child = entry.value_ptr.object;
+                const cm = child.get("mode") orelse continue;
+                if (cm == .string and std.mem.eql(u8, cm.string, "affine")) {
+                    const g = child.get("group_size") orelse return error.InvalidConfig;
+                    return switch (g) {
+                        .integer => |n| std.math.cast(u32, n) orelse error.InvalidConfig,
+                        else => error.InvalidConfig,
+                    };
+                }
+            }
+            return 0;
+        }
+    }
     const g = q.object.get("group_size") orelse return error.InvalidConfig;
     return switch (g) {
         .integer => |n| std.math.cast(u32, n) orelse error.InvalidConfig,
@@ -5029,4 +5079,18 @@ test "Engine d2_gate backoff helpers preserve spins<=16 stress tests and disable
     try std.testing.expect(!shouldDisableD2Gate(200_000, 1, 2));
     try std.testing.expect(shouldDisableD2Gate(200_000, 2, 0));
     try std.testing.expect(shouldDisableD2Gate(20_000_000, 0, 3));
+}
+
+test "quantGroup supports unquantized, uniform affine, and mixed OptiQ quantization configs" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    try std.testing.expectEqual(@as(u32, 0), try quantGroup(a, "{}"));
+    try std.testing.expectEqual(@as(u32, 64), try quantGroup(a, "{\"quantization\":{\"group_size\":64,\"bits\":4}}"));
+    try std.testing.expectEqual(@as(u32, 64), try quantGroup(a, "{\"quantization\":{\"group_size\":64,\"bits\":4,\"mode\":\"affine\"}}"));
+    try std.testing.expectEqual(@as(u32, 0), try quantGroup(a, "{\"quantization\":{\"group_size\":16,\"bits\":4,\"mode\":\"nvfp4\"}}"));
+    try std.testing.expectEqual(@as(u32, 64), try quantGroup(a,
+        \\{"quantization":{"group_size":16,"bits":4,"mode":"nvfp4","model.language_model.embed_tokens":{"bits":8,"group_size":64,"mode":"affine"}}}
+    ));
 }

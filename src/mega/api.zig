@@ -18,10 +18,9 @@ const exec = @import("exec.zig");
 const frontend = @import("frontend.zig");
 const loader = @import("loader.zig");
 const tokenizer = @import("tokenizer.zig");
+const presets = @import("presets.zig");
 const Knobs = @import("knobs.zig").Knobs;
 const metal = @import("weights").metal;
-
-const preset = @embedFile("presets/exact.json");
 
 /// One turn of a conversation: `.system`, `.user` or `.assistant`, and its text.
 pub const Message = chat.Message;
@@ -75,7 +74,7 @@ pub const Model = struct {
         const model_type = try exec.modelType(a, config);
         m.template = frontend.chatTemplate(model_type) orelse return error.NoChatTemplate;
 
-        var knobs = try Knobs.parseJson(a, preset);
+        var knobs = try Knobs.parseJson(a, presets.defaultJsonForModel(model_type));
         knobs.batch = options.batch;
         knobs.scratch_reuse = true;
         knobs.d2_gate = options.gate;

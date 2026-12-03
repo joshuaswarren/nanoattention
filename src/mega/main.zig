@@ -12,6 +12,7 @@ const dflash2 = @import("dflash2.zig");
 const inkling_vision = @import("inkling_vision.zig");
 const io = @import("io.zig");
 const kv_cartridge = @import("kv_cartridge.zig");
+const presets = @import("presets.zig");
 const Knobs = @import("knobs.zig").Knobs;
 const weights = @import("weights");
 
@@ -29,9 +30,11 @@ const usage =
     \\  nano mlx-op linear --m M --k K --n N --group G --weights W --x X --out Y  (src/mega/mlxop.zig)
     \\  nano bench CHECKPOINT --prompt-tokens N [--decode-tokens 256] [--repeats 3] [--bench-tokens F]
     \\        [--decode-mode teacher-forced|greedy | --bench-greedy 1] [--profile-decode 1]
+    \\        (uses the model's tuned preset; pass --knobs reference for the unoptimized reference)
     \\  nano attnbench [REPEATS] [KEYS...] [rows=N]  (Inkling relative attention on synthetic K/V)
-    \\Common: --context N (default 4096), --knobs FILE.json, --knob name=value (repeatable,
-    \\        applied after --knobs), --kv-in PATH, --kv-out PATH, --kv-dtype f32|bf16,
+    \\Common: --context N (default 4096), --knobs PRESET|FILE.json (presets: reference, inkling, exact,
+    \\        mlx-prefill, qwen38, lfm-ios), --knob name=value (repeatable, applied after --knobs),
+    \\        --kv-in PATH, --kv-out PATH, --kv-dtype f32|bf16,
     \\        --sliding-visible N, --embed-round none|bf16,
     \\        --loop-passes 1..N, --loopcd off|hidden|logits|logits-adaptive,
     \\        --loopcd-omega W (default 1.0), --loopcd-weak-pass N (default 1),
@@ -146,6 +149,7 @@ fn runMain(init: std.process.Init) !void {
     var max_tokens: u32 = 32;
     var draft_dir: ?[]const u8 = null;
     var bench_input: bench.Input = .{};
+    var knobs_arg: ?[]const u8 = null;
     // --knob flags apply after --knobs FILE whatever their order on the line.
     var knob_flags: std.ArrayList([]const u8) = .empty;
     while (args.next()) |flag| {
@@ -153,7 +157,7 @@ fn runMain(init: std.process.Init) !void {
         if (std.mem.eql(u8, flag, "--context")) {
             common.context = try std.fmt.parseInt(u32, value, 10);
         } else if (std.mem.eql(u8, flag, "--knobs")) {
-            common.knobs = try Knobs.parseJson(a, try loader.readFile(a, value));
+            knobs_arg = value;
         } else if (std.mem.eql(u8, flag, "--knob")) {
             try knob_flags.append(a, value);
         } else if (std.mem.eql(u8, flag, "--sliding-visible")) {
@@ -227,12 +231,26 @@ fn runMain(init: std.process.Init) !void {
             return error.UnknownFlag;
         }
     }
+    var preset_label: []const u8 = "reference";
+    if (knobs_arg) |arg| {
+        preset_label = arg;
+        const json_bytes = presets.byName(arg) orelse try loader.readFile(a, arg);
+        common.knobs = try Knobs.parseJson(a, json_bytes);
+    } else if (std.mem.eql(u8, command, "bench")) {
+        const cfg_path = try std.fs.path.join(a, &.{ directory, "config.json" });
+        const cfg_bytes = try loader.readFile(a, cfg_path);
+        const model_type = try exec.modelType(a, cfg_bytes);
+        const name = presets.defaultNameForModel(model_type);
+        preset_label = name;
+        common.knobs = try Knobs.parseJson(a, presets.byName(name).?);
+    }
     for (knob_flags.items) |value| {
         const eq = std.mem.indexOfScalar(u8, value, '=') orelse return error.InvalidKnob;
         try common.knobs.set(value[0..eq], value[eq + 1 ..]);
     }
     if (draft_dir != null) common.knobs.d2_gate = false;
     try common.knobs.validate();
+    bench_input.preset = preset_label;
 
     if (std.mem.eql(u8, command, "inspect")) return inspect(gpa, a, directory, common);
     const loaded = try loader.load(gpa, a, directory, common.knobs, common.context, common.options);
@@ -247,7 +265,7 @@ fn runMain(init: std.process.Init) !void {
         draft = try dflash2.Draft.init(gpa, &loaded.engine, dd);
     }
     defer if (draft) |d| d.deinit();
-    std.debug.print("nano: {s}, {d} ops, {d} states, context={d}, batch={d}, {d} mapped bytes\n", .{ loaded.program.meta.model_type, loaded.program.ops.len, loaded.program.states.len, loaded.engine.context, loaded.engine.batch, loaded.store.bytes });
+    std.debug.print("nano: {s}, preset={s}, {d} ops, {d} states, context={d}, batch={d}, {d} mapped bytes\n", .{ loaded.program.meta.model_type, preset_label, loaded.program.ops.len, loaded.program.states.len, loaded.engine.context, loaded.engine.batch, loaded.store.bytes });
     if (std.mem.eql(u8, command, "session")) {
         if (kv_in) |path| _ = try kv_cartridge.load(&loaded.engine, a, path);
         var vision: ?inkling_vision.VisionEncoder = null;
@@ -549,6 +567,7 @@ test {
     _ = @import("inkling2_loop.zig");
     _ = @import("packed.zig");
     _ = @import("knobs.zig");
+    _ = @import("presets.zig");
     _ = @import("session.zig");
     _ = @import("kv_cartridge.zig");
     _ = @import("dflash2.zig");

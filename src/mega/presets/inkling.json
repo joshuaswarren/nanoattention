@@ -51,6 +51,8 @@
   "relative_inline_bias": true,
   "fuse_merge_norm": true,
   "bf16_verify_mma": true,
+  "x2_linear": true,
+  "x2_half": true,
   "dflash_dcut": true,
   "dflash_quant": 1
 }

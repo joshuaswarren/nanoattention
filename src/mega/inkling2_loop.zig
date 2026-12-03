@@ -1,9 +1,13 @@
 //! Native text graph for the pinned Inkling-2 Mini checkpoint.
 //! Vision encoding lives in `inkling_vision.zig` and splices into the post-embed_norm hidden state.
 const std = @import("std");
+const builtin = @import("builtin");
 const chat = @import("chat.zig");
 const ir = @import("ir.zig");
 const packed_weights = @import("packed.zig");
+
+pub const Layout = packed_weights.Layout;
+pub const Checkpoint = @import("lfm3.zig").Checkpoint;
 
 pub const LayerKind = enum { local, global };
 
@@ -138,10 +142,14 @@ pub fn parse(a: std.mem.Allocator, bytes: []const u8) !Config {
     const parsed = try std.json.parseFromSliceLeaky(std.json.Value, a, bytes, .{});
     const root = try object(parsed);
     if (!std.mem.eql(u8, try string(root.get("model_type")), "inkling2_loop")) return error.NotInkling2Loop;
-    try expectString(root, "dtype", "bfloat16");
+    if (root.get("dtype") != null) try expectString(root, "dtype", "bfloat16");
     const text = try object(root.get("text_config"));
     try expectString(text, "model_type", "inkling2_loop_text");
-    try expectString(text, "torch_dtype", "bfloat16");
+    if (text.get("torch_dtype") != null) {
+        try expectString(text, "torch_dtype", "bfloat16");
+    } else {
+        try expectString(text, "dtype", "bfloat16");
+    }
 
     const hidden = try integer(text.get("hidden_size"), null);
     const n_layers = try integer(text.get("num_hidden_layers"), null);
@@ -310,12 +318,28 @@ pub const LoopCdMode = enum { off, hidden, logits, logits_adaptive };
 pub const NoPeMode = enum { off, global, all };
 
 pub const Options = struct {
+    layout: Layout = .official,
     loop_passes: ?u32 = null,
     loopcd: LoopCdMode = .off,
     loopcd_omega: f32 = 1.0,
     loopcd_weak_pass: u32 = 1,
     nope: NoPeMode = .off,
 };
+
+pub fn detectLayout(checkpoint: Checkpoint) !Layout {
+    if (checkpoint.has(checkpoint.context, "model.llm.embed.weight")) return .official;
+    if (checkpoint.has(checkpoint.context, "model.language_model.embed_tokens.weight")) return .mlx;
+    if (checkpoint.has(checkpoint.context, "language_model.model.embed_tokens.weight")) {
+        if (!builtin.is_test) {
+            std.debug.print(
+                "nano: unsupported Inkling 2 Mini checkpoint layout (language_model.model.* / mlx-vlm split-MLP). Supported formats: thinkingmachines/Inkling-2-Mini (model.llm.*) and mlx-lm exports such as mlx-community/Inkling-2-Mini-4bit (model.language_model.*).\n",
+                .{},
+            );
+        }
+        return error.UnsupportedCheckpointLayout;
+    }
+    return .official;
+}
 
 pub fn parseLoopCdMode(value: []const u8) ?LoopCdMode {
     if (std.mem.eql(u8, value, "off")) return .off;
@@ -355,13 +379,18 @@ pub fn buildWithOptions(gpa: std.mem.Allocator, bytes: []const u8, options: Opti
 const Lowering = struct {
     b: *ir.Builder,
     c: Config,
+    layout: Layout = .official,
     nope: NoPeMode = .off,
 
     fn scratch(self: Lowering, name: []const u8, width: u32) !ir.View {
         return self.b.view(try self.b.state(.{ .name = name, .kind = .scratch, .width = width }));
     }
     fn weight(self: Lowering, name: []const u8, shape: []const usize) !ir.WeightId {
-        return self.b.weight(try self.b.print("model.llm.{s}", .{name}), shape);
+        const prefix: []const u8 = switch (self.layout) {
+            .official => "model.llm",
+            .mlx => "model.language_model",
+        };
+        return self.b.weight(try self.b.print("{s}.{s}", .{ prefix, name }), shape);
     }
     fn layerWeight(self: Lowering, layer: u32, name: []const u8, shape: []const usize) !ir.WeightId {
         return self.weight(try self.b.print("layers.{d}.{s}", .{ layer, name }), shape);
@@ -422,12 +451,29 @@ const Lowering = struct {
         const state = try self.cache(v, name, x.width, c.conv_taps - 1);
         try self.b.op(.{ .store = .{ .src = x, .dst = state } });
         const out = try self.scratch("sconv", x.width);
+        const w_stem: []const u8 = switch (self.layout) {
+            .official => name,
+            .mlx => if (std.mem.eql(u8, name, "attn_sconv"))
+                "post_attention_convolution"
+            else if (std.mem.eql(u8, name, "mlp_sconv"))
+                "post_mlp_convolution"
+            else if (std.mem.eql(u8, name, "attn.k_sconv"))
+                "self_attn.k_sconv"
+            else if (std.mem.eql(u8, name, "attn.v_sconv"))
+                "self_attn.v_sconv"
+            else
+                unreachable,
+        };
         if (dynamic_input) |d| {
-            const sw = try self.layerWeight(v.weight_layer, try self.b.print("{s}.static_w", .{name}), &.{ c.conv_taps, x.width });
-            const taps = try self.layerDense(v.weight_layer, d, try self.b.print("{s}.weight_proj", .{name}), c.kv_heads * c.conv_taps, .bf16);
+            const static_suffix = if (self.layout == .official) "static_w" else "static_weight";
+            const proj_suffix = if (self.layout == .official) "weight_proj" else "weight_proj.weight";
+            const sw = try self.layerWeight(v.weight_layer, try self.b.print("{s}.{s}", .{ w_stem, static_suffix }), &.{ c.conv_taps, x.width });
+            const taps = try self.layerDense(v.weight_layer, d, try self.b.print("{s}.{s}", .{ w_stem, proj_suffix }), c.kv_heads * c.conv_taps, .bf16);
             try self.b.op(.{ .inkling_dynamic_conv = .{ .src = state, .static_weight = sw, .dynamic = taps, .residual = x, .out = out, .heads = c.kv_heads, .taps = c.conv_taps, .round = .bf16 } });
         } else {
-            const w = try self.layerWeight(v.weight_layer, try self.b.print("{s}.weight", .{name}), &.{ x.width, 1, c.conv_taps });
+            const w_shape: []const usize = if (self.layout == .official) &.{ x.width, 1, c.conv_taps } else &.{ x.width, c.conv_taps, 1 };
+            const w_suffix = if (self.layout == .official) "weight" else "conv1d.weight";
+            const w = try self.layerWeight(v.weight_layer, try self.b.print("{s}.{s}", .{ w_stem, w_suffix }), w_shape);
             try self.b.op(.{ .inkling_short_conv = .{ .src = state, .weight = w, .residual = x, .out = out, .taps = c.conv_taps, .round = .bf16 } });
         }
         return out;
@@ -443,18 +489,19 @@ const Lowering = struct {
         const nope = self.nope == .all or (self.nope == .global and global);
         const q_dim = c.heads * c.head_dim;
         const kv_dim = c.kv_heads * c.head_dim;
-        const q = try self.layerDense(layer, inputs[0], "attn.wq_du.weight", q_dim, .bf16);
-        const r = if (nope) null else try self.layerDense(layer, inputs[0], "attn.wr_du.weight", c.heads * c.rel_dim, .bf16);
-        const gate = try self.layerDense(layer, inputs[0], "attn.gate_attn.weight", q_dim, .bf16);
-        const sink = try self.layerDense(layer, inputs[0], "attn.attn_sink_proj.weight", c.heads, .bf16);
-        const k = try self.layerDense(layer, inputs[1], "attn.wk_dv.weight", kv_dim, .bf16);
-        const value = try self.layerDense(layer, inputs[2], "attn.wv_dv.weight", kv_dim, .bf16);
+        const mlx = self.layout == .mlx;
+        const q = try self.layerDense(layer, inputs[0], if (mlx) "self_attn.q_proj.weight" else "attn.wq_du.weight", q_dim, .bf16);
+        const r = if (nope) null else try self.layerDense(layer, inputs[0], if (mlx) "self_attn.r_proj.weight" else "attn.wr_du.weight", c.heads * c.rel_dim, .bf16);
+        const gate = try self.layerDense(layer, inputs[0], if (mlx) "self_attn.gate_proj.weight" else "attn.gate_attn.weight", q_dim, .bf16);
+        const sink = try self.layerDense(layer, inputs[0], if (mlx) "self_attn.sink_proj.weight" else "attn.attn_sink_proj.weight", c.heads, .bf16);
+        const k = try self.layerDense(layer, inputs[1], if (mlx) "self_attn.k_proj.weight" else "attn.wk_dv.weight", kv_dim, .bf16);
+        const value = try self.layerDense(layer, inputs[2], if (mlx) "self_attn.v_proj.weight" else "attn.wv_dv.weight", kv_dim, .bf16);
         const ck = try self.conv(v, k, "attn.k_sconv", if (global) inputs[1] else null);
         const cv = try self.conv(v, value, "attn.v_sconv", if (global) inputs[2] else null);
         const nv = try self.norm(cv, null, c.head_dim, .bf16);
-        try self.clip(q, c.head_dim, c.qk_clip, try self.layerWeight(layer, "attn.q_l2_clip.scale", &.{ c.heads, c.head_dim }));
+        try self.clip(q, c.head_dim, c.qk_clip, try self.layerWeight(layer, if (mlx) "self_attn.q_l2_clip.scale" else "attn.q_l2_clip.scale", &.{ c.heads, c.head_dim }));
         try self.clip(ck, c.head_dim, c.qk_clip, null);
-        if (r) |rv| try self.clip(rv, c.rel_dim, c.rel_clip, try self.layerWeight(layer, "attn.rel_l2_clip.scale", &.{ c.heads, c.rel_dim }));
+        if (r) |rv| try self.clip(rv, c.rel_dim, c.rel_clip, try self.layerWeight(layer, if (mlx) "self_attn.rel_l2_clip.scale" else "attn.rel_l2_clip.scale", &.{ c.heads, c.rel_dim }));
         if (global) {
             const tau: ir.RowTransform = .{ .log_position_scale = .{ .floor = c.log_scaling_floor, .alpha = c.log_scaling_alpha } };
             try self.transform(q, q, tau, .bf16);
@@ -466,7 +513,7 @@ const Lowering = struct {
         if (r) |rv| {
             extent = if (global) c.rel_extent else c.window;
             bias = try self.scratch("relative_bias", c.heads * extent);
-            const rel = try self.layerWeight(layer, "attn.rel_logits_proj.proj", &.{ c.rel_dim, extent });
+            const rel = try self.layerWeight(layer, if (mlx) "self_attn.rel_logits_proj.proj" else "attn.rel_logits_proj.proj", &.{ c.rel_dim, extent });
             try self.b.op(.{ .grouped_project = .{ .x = rv, .out = bias, .weight = rel, .groups = c.heads, .round = .bf16, .causal_prefix = true } });
         }
         const keys = try self.cache(v, "keys", kv_dim, window -| 1);
@@ -476,16 +523,25 @@ const Lowering = struct {
         const out = try self.scratch("attended", q_dim);
         try self.b.op(.{ .relative_attention = .{ .q = q, .bias = bias, .sink = sink, .keys = keys, .values = values, .out = out, .heads = c.heads, .kv_heads = c.kv_heads, .dim = c.head_dim, .relative_extent = extent, .window = window, .scale = 1 / @sqrt(@as(f32, @floatFromInt(c.head_dim))) } });
         const gated = try self.binary(.mul, try self.rounded(out, .bf16), gate, .sigmoid, .bf16);
-        return self.layerDense(layer, gated, "attn.wo_ud.weight", c.hidden, .bf16);
+        return self.layerDense(layer, gated, if (mlx) "self_attn.o_proj.weight" else "attn.wo_ud.weight", c.hidden, .bf16);
     }
     const Bank = struct { blocks: ir.View, last: ir.View };
     fn message(self: Lowering, v: Visit, input: ir.View, bank: Bank, stream: usize) !ir.View {
         const c = self.c;
         const local = v.physical_layer - c.loop_start;
-        const key_value = stream == 1 or stream == 2;
-        const w = try self.weight(if (key_value) "middle_cycle_cross_pass_kv_queries" else "middle_cycle_cross_pass_queries", &.{ 2 * (c.loop_end - c.loop_start), c.hidden });
-        const msg = try self.depth(bank.blocks, bank.last, w, 2 * local + @as(u32, @intFromBool(stream >= 2)));
-        const stem = [_][]const u8{ "attn", "k", "v", "mlp" };
+        const msg = switch (self.layout) {
+            .official => blk: {
+                const key_value = stream == 1 or stream == 2;
+                const w = try self.weight(if (key_value) "middle_cycle_cross_pass_kv_queries" else "middle_cycle_cross_pass_queries", &.{ 2 * (c.loop_end - c.loop_start), c.hidden });
+                break :blk try self.depth(bank.blocks, bank.last, w, 2 * local + @as(u32, @intFromBool(stream >= 2)));
+            },
+            .mlx => blk: {
+                const w = try self.weight("message_input.query", &.{ c.loop_end - c.loop_start, 4, c.hidden });
+                break :blk try self.depth(bank.blocks, bank.last, w, local * 4 + @as(u32, @intCast(stream)));
+            },
+        };
+        const off_stem = [_][]const u8{ "attn", "k", "v", "mlp" };
+        const mlx_stem = [_][]const u8{ "q", "k", "v", "mlp" };
         // [norm(input), norm(message)] rounded to BF16, then [forget, gain]: each half
         // is normalized, rounded or projected in place in its pair.
         const cat = try self.pair(c.hidden);
@@ -493,10 +549,22 @@ const Lowering = struct {
             try self.b.op(.{ .rmsnorm = .{ .x = x, .weight = null, .out = half, .group = c.hidden, .eps = c.eps } });
             _ = try self.rounded(half, .bf16);
         }
-        const d = try self.layerDense(v.weight_layer, joined(cat), try self.b.print("controllers.{s}.down_weight", .{stem[stream]}), c.gate_rank, .bf16);
+        const down_name = switch (self.layout) {
+            .official => try self.b.print("controllers.{s}.down_weight", .{off_stem[stream]}),
+            .mlx => try self.b.print("{s}_message_gate.down_proj.weight", .{mlx_stem[stream]}),
+        };
+        const d = try self.layerDense(v.weight_layer, joined(cat), down_name, c.gate_rank, .bf16);
         const gates = try self.pair(c.hidden);
-        for ([_][]const u8{ "forget_weight", "gain_weight" }, gates) |name, half| {
-            const gate_w = try self.layerWeight(v.weight_layer, try self.b.print("controllers.{s}.{s}", .{ stem[stream], name }), &.{ c.hidden, d.width });
+        const gate_names: [2][]const u8 = switch (self.layout) {
+            .official => .{ "forget_weight", "gain_weight" },
+            .mlx => .{ "forget_gate_proj.weight", "message_gate_proj.weight" },
+        };
+        for (gate_names, gates) |name, half| {
+            const gname = switch (self.layout) {
+                .official => try self.b.print("controllers.{s}.{s}", .{ off_stem[stream], name }),
+                .mlx => try self.b.print("{s}_message_gate.{s}", .{ mlx_stem[stream], name }),
+            };
+            const gate_w = try self.layerWeight(v.weight_layer, gname, &.{ c.hidden, d.width });
             try self.b.op(.{ .linear = .{ .w = gate_w, .x = d, .out = half, .input_bf16 = true } });
         }
         const out = try self.scratch("message_merge", c.hidden);
@@ -508,24 +576,32 @@ const Lowering = struct {
         const h = c.hidden;
         const layer = v.weight_layer;
         const global = c.layers[layer] == .global;
+        const mlx = self.layout == .mlx;
         const partial = try self.norm(hidden, null, h, .none);
         var inputs: [3]ir.View = @splat(hidden);
         if (layer > 0) {
-            const name = try self.b.print("attn_res.attn_queries.{d}", .{layer - 1});
+            const name = if (mlx)
+                try self.b.print("layers.{d}.attention_input.query", .{layer})
+            else
+                try self.b.print("attn_res.attn_queries.{d}", .{layer - 1});
             const query = try self.weight(name, if (global) &.{ 3, h } else &.{h});
             const bank = slice(blocks, 0, count.* * h);
             if (global) {
                 for (&inputs, 0..) |*x, i| x.* = try self.depth(bank, partial, query, @intCast(i));
             } else inputs = @splat(try self.depth(bank, partial, query, 0));
         }
-        const norms = [_][]const u8{ "q_input_norm.weight", "k_input_norm.weight", "v_input_norm.weight" };
+        const norms: [3][]const u8 = if (mlx)
+            .{ "q_input_layernorm.weight", "k_input_layernorm.weight", "v_input_layernorm.weight" }
+        else
+            .{ "q_input_norm.weight", "k_input_norm.weight", "v_input_norm.weight" };
+        const attn_norm_name = if (mlx) "input_layernorm.weight" else "attn_norm.weight";
         if (global or prior != null) {
             for (&inputs, 0..) |*x, i| {
                 if (prior) |bank| x.* = try self.message(v, x.*, bank, i);
-                x.* = try self.norm(x.*, try self.layerWeight(layer, if (global) norms[i] else "attn_norm.weight", &.{h}), h, .bf16);
+                x.* = try self.norm(x.*, try self.layerWeight(layer, if (global) norms[i] else attn_norm_name, &.{h}), h, .bf16);
             }
         } else {
-            const w = try self.layerWeight(layer, "attn_norm.weight", &.{h});
+            const w = try self.layerWeight(layer, attn_norm_name, &.{h});
             inputs = @splat(if (layer == 0) try self.normBf16Input(inputs[0], w) else try self.norm(inputs[0], w, h, .bf16));
         }
         const attn = try self.conv(v, try self.attention(v, inputs), "attn_sconv", null);
@@ -535,15 +611,19 @@ const Lowering = struct {
             break :blk attn;
         } else try self.binary(.add, hidden, attn, .identity, .none);
         const mp = try self.norm(residual, null, h, .none);
-        const mq = try self.weight(try self.b.print("attn_res.mlp_queries.{d}", .{layer}), &.{h});
+        const mq_name = if (mlx)
+            try self.b.print("layers.{d}.mlp_input.query", .{layer})
+        else
+            try self.b.print("attn_res.mlp_queries.{d}", .{layer});
+        const mq = try self.weight(mq_name, &.{h});
         var m = try self.depth(slice(blocks, 0, count.* * h), mp, mq, 0);
         if (prior) |bank| m = try self.message(v, m, bank, 3);
-        m = try self.norm(m, try self.layerWeight(layer, "mlp_norm.weight", &.{h}), h, .bf16);
+        m = try self.norm(m, try self.layerWeight(layer, if (mlx) "post_attention_layernorm.weight" else "mlp_norm.weight", &.{h}), h, .bf16);
         const route_logits = try self.layerDense(layer, m, "mlp.gate.weight", c.experts, .none);
-        const correction = try self.layerWeight(layer, "mlp.gate.bias", &.{c.experts});
+        const correction = try self.layerWeight(layer, if (mlx) "mlp.gate.e_score_correction_bias" else "mlp.gate.bias", &.{c.experts});
         const routes = try self.scratch("routes", 2 * c.top_k);
         try self.b.op(.{ .route_topk = .{ .logits = route_logits, .correction = correction, .out = routes, .experts = c.experts, .top_k = c.top_k, .eps = 1e-20, .scale = c.route_scale } });
-        const experts = try packed_weights.declareLayer(self.b, layer, c.experts, h, c.intermediate);
+        const experts = try packed_weights.declareLayerWithLayout(self.b, layer, c.experts, h, c.intermediate, self.layout);
         const up = try self.scratch("experts_up", c.top_k * c.intermediate);
         const down = try self.scratch("experts_down", h);
         try self.b.op(.{ .expert_gate_up = .{ .x = m, .routes = routes, .out = up, .bank = experts.gate_up, .experts = c.experts, .top_k = c.top_k, .gate_cap = c.gate_softcap, .up_cap = c.up_softcap, .round = .bf16, .input_bf16 = true } });
@@ -557,15 +637,16 @@ pub fn lower(gpa: std.mem.Allocator, c: Config) !ir.Program {
     return lowerWithOptions(gpa, c, .{});
 }
 
-fn lowerWithOptions(gpa: std.mem.Allocator, c: Config, options: Options) !ir.Program {
+pub fn lowerWithOptions(gpa: std.mem.Allocator, c: Config, options: Options) !ir.Program {
     var b = ir.Builder.init(gpa);
     errdefer b.deinit();
-    const l: Lowering = .{ .b = &b, .c = c, .nope = options.nope };
+    const l: Lowering = .{ .b = &b, .c = c, .layout = options.layout, .nope = options.nope };
+    const mlx = options.layout == .mlx;
     const h = c.hidden;
     const tokens = b.view(try b.state(.{ .name = "tokens", .kind = .tokens, .width = 1 }));
     _ = try b.state(.{ .name = "position", .kind = .position, .width = 1 });
     const embed = try l.scratch("embedding", h);
-    try b.op(.{ .embed = .{ .table = try l.weight("embed.weight", &.{ c.vocab, h }), .tokens = tokens, .out = embed } });
+    try b.op(.{ .embed = .{ .table = try l.weight(if (mlx) "embed_tokens.weight" else "embed.weight", &.{ c.vocab, h }), .tokens = tokens, .out = embed } });
     var hidden = try l.normBf16Input(embed, try l.weight("embed_norm.weight", &.{h}));
     try b.trace(hidden);
     const blocks = try l.scratch("attention_blocks", @as(u32, @intCast(c.layers.len)) / c.block_layers * h);
@@ -619,9 +700,9 @@ fn lowerWithOptions(gpa: std.mem.Allocator, c: Config, options: Options) !ir.Pro
             }
         }
     }
-    const output_query = try l.weight("attn_res.output_query", &.{h});
+    const output_query = try l.weight(if (mlx) "final_input.query" else "attn_res.output_query", &.{h});
     const norm_w = try l.weight("norm.weight", &.{h});
-    const unembed_w = try l.weight("unembed.weight", &.{ c.vocab, h });
+    const unembed_w = try b.weight(if (mlx) "lm_head.weight" else "model.llm.unembed.weight", &.{ c.vocab, h });
     const head = b.mark();
     const partial = try l.norm(hidden, null, h, .none);
     const final = try l.depth(Lowering.slice(blocks, 0, count * h), partial, output_query, 0);
@@ -691,37 +772,84 @@ extern "c" fn mkdtemp([*:0]u8) ?[*:0]u8;
 extern "c" fn unlink([*:0]const u8) c_int;
 extern "c" fn rmdir([*:0]const u8) c_int;
 
+fn isNvfp4ScaleWeight(p: *const ir.Program, wid: ir.WeightId) bool {
+    for (p.ops) |op| switch (op) {
+        .expert_gate_up => |e| if (e.bank.scales == wid) return e.bank.amax != null,
+        .expert_down => |e| if (e.bank.scales == wid) return e.bank.amax != null,
+        else => {},
+    };
+    return false;
+}
+
 pub fn writeFixture(a: std.mem.Allocator, p: *const ir.Program, path: []const u8) !void {
     // A real safetensors file exercises name/shape binding as well as Metal.
     var header: std.ArrayList(u8) = .empty;
     var data: std.ArrayList(u8) = .empty;
     try header.append(a, '{');
     for (p.weights, 0..) |w, i| {
+        const kind: enum { f32, bf16, u32, other } = if (w.raw_dtype) |t| switch (t) {
+            .u8, .f8_e4m3 => .other,
+            .u32 => .u32,
+            .f32 => .f32,
+        } else if (std.mem.endsWith(u8, w.name, "gate.bias") or
+            std.mem.endsWith(u8, w.name, "e_score_correction_bias") or
+            std.mem.indexOf(u8, w.name, "queries") != null or
+            std.mem.endsWith(u8, w.name, ".query") or
+            std.mem.endsWith(u8, w.name, "output_query")) .f32 else .bf16;
         const dtype: []const u8 = if (w.raw_dtype) |t| switch (t) {
             .u8 => "U8",
+            .u32 => "U32",
             .f8_e4m3 => "F8_E4M3",
             .f32 => "F32",
-        } else if (std.mem.endsWith(u8, w.name, "gate.bias") or std.mem.indexOf(u8, w.name, "queries") != null or std.mem.endsWith(u8, w.name, "output_query")) "F32" else "BF16";
+        } else switch (kind) {
+            .f32 => "F32",
+            .bf16 => "BF16",
+            else => unreachable,
+        };
         const offset = data.items.len;
         var count: usize = 1;
         for (w.shape) |dim| count *= dim;
-        for (0..count) |j| {
-            const varied = @as(f32, @floatFromInt(@as(i32, @intCast((j * 11 + j / 32 + i * 17) % 19)) - 9)) / 128;
-            const unit_weight = std.mem.endsWith(u8, w.name, "norm.weight") or std.mem.endsWith(u8, w.name, "clip.scale");
-            const v: f32 = if (unit_weight) 1 + varied else varied;
-            if (std.mem.eql(u8, dtype, "F32")) {
-                var bytes: [4]u8 = undefined;
-                std.mem.writeInt(u32, &bytes, @bitCast(if (w.raw_dtype != null) @as(f32, 1) else v), .little);
-                try data.appendSlice(a, &bytes);
-            } else if (std.mem.eql(u8, dtype, "BF16")) {
-                var bytes: [2]u8 = undefined;
-                std.mem.writeInt(u16, &bytes, @truncate(@as(u32, @bitCast(v)) >> 16), .little);
-                try data.appendSlice(a, &bytes);
-            } else {
-                const scales = std.mem.endsWith(u8, w.name, "weight_scale");
+        const unit_weight = std.mem.endsWith(u8, w.name, "norm.weight") or std.mem.endsWith(u8, w.name, "clip.scale");
+        const scales = std.mem.endsWith(u8, w.name, "weight_scale") or std.mem.endsWith(u8, w.name, ".scales");
+        const is_global_scale = std.mem.endsWith(u8, w.name, ".global_scale");
+        switch (kind) {
+            .f32 => {
+                const out = try data.addManyAsSlice(a, count * 4);
+                if (w.raw_dtype != null) {
+                    var bytes: [4]u8 = undefined;
+                    const fv: f32 = if (is_global_scale) packed_weights.mlx_nvfp4_scale else 1;
+                    std.mem.writeInt(u32, &bytes, @bitCast(fv), .little);
+                    for (0..count) |j| @memcpy(out[j * 4 ..][0..4], &bytes);
+                } else {
+                    for (0..count) |j| {
+                        const varied = @as(f32, @floatFromInt(@as(i32, @intCast((j * 11 + j / 32 + i * 17) % 19)) - 9)) / 128;
+                        const v: f32 = if (unit_weight) 1 + varied else varied;
+                        std.mem.writeInt(u32, out[j * 4 ..][0..4], @bitCast(v), .little);
+                    }
+                }
+            },
+            .bf16 => {
+                const out = try data.addManyAsSlice(a, count * 2);
+                for (0..count) |j| {
+                    const varied = @as(f32, @floatFromInt(@as(i32, @intCast((j * 11 + j / 32 + i * 17) % 19)) - 9)) / 128;
+                    const v: f32 = if (unit_weight) 1 + varied else varied;
+                    std.mem.writeInt(u16, out[j * 2 ..][0..2], @truncate(@as(u32, @bitCast(v)) >> 16), .little);
+                }
+            },
+            .u32 => {
                 const values = [_]u8{ 0x18, 0x1a, 0x9c, 0x00, 0x21, 0xa0, 0x02 };
-                try data.append(a, if (scales) (if (w.raw_dtype.? == .u8) @as(u8, 125) else 0x18) else values[(j + j / 32 + i) % values.len]);
-            }
+                const out = try data.addManyAsSlice(a, count * 4);
+                for (0..count * 4) |byte_idx| out[byte_idx] = values[(byte_idx + byte_idx / 32 + i) % values.len];
+            },
+            .other => {
+                const out = try data.addManyAsSlice(a, count);
+                if (scales) {
+                    @memset(out, if (isNvfp4ScaleWeight(p, @intCast(i))) @as(u8, 0x18) else 125);
+                } else {
+                    const values = [_]u8{ 0x18, 0x1a, 0x9c, 0x00, 0x21, 0xa0, 0x02 };
+                    for (0..count) |j| out[j] = values[(j + j / 32 + i) % values.len];
+                }
+            },
         }
         try header.appendSlice(a, try std.fmt.allocPrint(a, "{s}\"{s}\":{{\"dtype\":\"{s}\",\"shape\":[", .{ if (i == 0) "" else ",", w.name, dtype }));
         for (w.shape, 0..) |dim, j| try header.appendSlice(a, try std.fmt.allocPrint(a, "{s}{d}", .{ if (j == 0) "" else ",", dim }));
@@ -3534,4 +3662,488 @@ test "Inkling chat template matches HuggingFace text-only chat_template.jinja" {
         "<|end_message|><|content_model_end_sampling|><|message_user|><|content_image|><|unused_200054|><|unused_200054|><|unused_200054|><|end_message|><|message_user|><|content_text|>Again<|end_message|>",
         img_next,
     );
+}
+
+fn mockHasOfficial(_: *const anyopaque, name: []const u8) bool {
+    return std.mem.eql(u8, name, "model.llm.embed.weight");
+}
+
+fn mockHasMlx(_: *const anyopaque, name: []const u8) bool {
+    return std.mem.eql(u8, name, "model.language_model.embed_tokens.weight");
+}
+
+fn mockHasMlxVlm(_: *const anyopaque, name: []const u8) bool {
+    return std.mem.eql(u8, name, "language_model.model.embed_tokens.weight");
+}
+
+fn mockHasNone(_: *const anyopaque, _: []const u8) bool {
+    return false;
+}
+
+test "Inkling2 parses MLX 4-bit config without root dtype and detects checkpoint layout" {
+    const gpa = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const mlx_cfg =
+        \\{"architectures":["Inkling2LoopForConditionalGeneration"],"eos_token_id":200006,
+        \\"model_type":"inkling2_loop","mtp_config":{"hidden_size":2304},
+        \\"quantization":{"group_size":64,"bits":4,"mode":"affine"},
+        \\"text_config":{"model_type":"inkling2_loop_text","torch_dtype":"bfloat16",
+        \\"model_max_length":1048576,"hidden_size":2304,"num_hidden_layers":24,"vocab_size":201024,
+        \\"num_attention_heads":24,"num_key_value_heads":8,"head_dim":128,"d_rel":16,
+        \\"rel_extent":1024,"q_bias":false,"o_bias":false,"log_scaling_n_floor":8192,
+        \\"log_scaling_alpha":0.1,"rms_norm_eps":0.000001,"use_value_norm_no_gamma":true,
+        \\"qk_l2_clip_threshold":22.627416997969522,"rel_l2_clip_threshold":8,
+        \\"local_layer_ids":[0,1,2,3,4,6,7,8,9,10,12,13,14,15,16,18,19,20,21,22],
+        \\"sconv_kernel_size":4,"unpadded_vocab_size":200058,"final_logit_softcapping":30,
+        \\"swa_head_dim":128,"swa_num_attention_heads":24,"swa_num_key_value_heads":8,
+        \\"sliding_window_size":1024,"n_layers_per_attn_res_block":6,
+        \\"attn_res_normalize_values":true,"n_routed_experts":128,"num_experts_per_tok":8,
+        \\"n_shared_experts":0,"intermediate_size":1152,"mlp_gate_softcap":4,
+        \\"mlp_up_softcap":25,"route_scale":8,"use_gate_bias":true,
+        \\"loop_config":{"core_start":6,"core_end":18,"num_passes":3,"gate_rank":64,"is_varloop":false}}}
+    ;
+    const c = try parse(a, mlx_cfg);
+    try std.testing.expectEqual(@as(u32, 48), c.logicalVisits());
+
+    var dummy: u8 = 0;
+    const ctx: *const anyopaque = &dummy;
+    try std.testing.expectEqual(Layout.official, try detectLayout(.{ .context = ctx, .has = mockHasOfficial }));
+    try std.testing.expectEqual(Layout.mlx, try detectLayout(.{ .context = ctx, .has = mockHasMlx }));
+    try std.testing.expectEqual(Layout.official, try detectLayout(.{ .context = ctx, .has = mockHasNone }));
+    try std.testing.expectError(error.UnsupportedCheckpointLayout, detectLayout(.{ .context = ctx, .has = mockHasMlxVlm }));
+
+    var p = try @import("frontend.zig").build(gpa, "inkling2_loop", mlx_cfg, .{ .context = ctx, .has = mockHasMlx }, .{});
+    defer p.deinit();
+    var has_embed = false;
+    var has_lm_head = false;
+    var has_u32_expert = false;
+    for (p.weights) |w| {
+        if (std.mem.eql(u8, w.name, "model.language_model.embed_tokens.weight")) has_embed = true;
+        if (std.mem.eql(u8, w.name, "lm_head.weight")) has_lm_head = true;
+        if (std.mem.eql(u8, w.name, "model.language_model.layers.0.mlp.experts.gate_up_proj.weight")) {
+            has_u32_expert = w.raw_dtype == .u32;
+        }
+    }
+    try std.testing.expect(has_embed and has_lm_head and has_u32_expert);
+}
+
+fn officialToMlxName(a: std.mem.Allocator, name: []const u8) ![]const u8 {
+    if (std.mem.eql(u8, name, "model.llm.embed.weight")) return "model.language_model.embed_tokens.weight";
+    if (std.mem.eql(u8, name, "model.llm.embed_norm.weight")) return "model.language_model.embed_norm.weight";
+    if (std.mem.eql(u8, name, "model.llm.norm.weight")) return "model.language_model.norm.weight";
+    if (std.mem.eql(u8, name, "model.llm.unembed.weight")) return "lm_head.weight";
+    if (std.mem.eql(u8, name, "model.llm.attn_res.output_query")) return "model.language_model.final_input.query";
+    if (std.mem.startsWith(u8, name, "model.llm.attn_res.attn_queries.")) {
+        const idx = try std.fmt.parseInt(u32, name["model.llm.attn_res.attn_queries.".len..], 10);
+        return std.fmt.allocPrint(a, "model.language_model.layers.{d}.attention_input.query", .{idx + 1});
+    }
+    if (std.mem.startsWith(u8, name, "model.llm.attn_res.mlp_queries.")) {
+        const idx = try std.fmt.parseInt(u32, name["model.llm.attn_res.mlp_queries.".len..], 10);
+        return std.fmt.allocPrint(a, "model.language_model.layers.{d}.mlp_input.query", .{idx});
+    }
+    if (!std.mem.startsWith(u8, name, "model.llm.layers.")) return error.UnexpectedOfficialTensorName;
+    const after_layers = name["model.llm.layers.".len..];
+    const dot = std.mem.indexOfScalar(u8, after_layers, '.') orelse return error.UnexpectedOfficialTensorName;
+    const layer = after_layers[0..dot];
+    const rest = after_layers[dot + 1 ..];
+    const suffix: []const u8 = blk: {
+        if (std.mem.eql(u8, rest, "q_input_norm.weight")) break :blk "q_input_layernorm.weight";
+        if (std.mem.eql(u8, rest, "k_input_norm.weight")) break :blk "k_input_layernorm.weight";
+        if (std.mem.eql(u8, rest, "v_input_norm.weight")) break :blk "v_input_layernorm.weight";
+        if (std.mem.eql(u8, rest, "attn_norm.weight")) break :blk "input_layernorm.weight";
+        if (std.mem.eql(u8, rest, "mlp_norm.weight")) break :blk "post_attention_layernorm.weight";
+        if (std.mem.eql(u8, rest, "attn_sconv.weight")) break :blk "post_attention_convolution.conv1d.weight";
+        if (std.mem.eql(u8, rest, "mlp_sconv.weight")) break :blk "post_mlp_convolution.conv1d.weight";
+        if (std.mem.eql(u8, rest, "attn.k_sconv.weight")) break :blk "self_attn.k_sconv.conv1d.weight";
+        if (std.mem.eql(u8, rest, "attn.v_sconv.weight")) break :blk "self_attn.v_sconv.conv1d.weight";
+        if (std.mem.eql(u8, rest, "attn.k_sconv.static_w")) break :blk "self_attn.k_sconv.static_weight";
+        if (std.mem.eql(u8, rest, "attn.v_sconv.static_w")) break :blk "self_attn.v_sconv.static_weight";
+        if (std.mem.eql(u8, rest, "attn.k_sconv.weight_proj")) break :blk "self_attn.k_sconv.weight_proj.weight";
+        if (std.mem.eql(u8, rest, "attn.v_sconv.weight_proj")) break :blk "self_attn.v_sconv.weight_proj.weight";
+        if (std.mem.eql(u8, rest, "attn.wq_du.weight")) break :blk "self_attn.q_proj.weight";
+        if (std.mem.eql(u8, rest, "attn.wr_du.weight")) break :blk "self_attn.r_proj.weight";
+        if (std.mem.eql(u8, rest, "attn.gate_attn.weight")) break :blk "self_attn.gate_proj.weight";
+        if (std.mem.eql(u8, rest, "attn.attn_sink_proj.weight")) break :blk "self_attn.sink_proj.weight";
+        if (std.mem.eql(u8, rest, "attn.wk_dv.weight")) break :blk "self_attn.k_proj.weight";
+        if (std.mem.eql(u8, rest, "attn.wv_dv.weight")) break :blk "self_attn.v_proj.weight";
+        if (std.mem.eql(u8, rest, "attn.wo_ud.weight")) break :blk "self_attn.o_proj.weight";
+        if (std.mem.eql(u8, rest, "attn.q_l2_clip.scale")) break :blk "self_attn.q_l2_clip.scale";
+        if (std.mem.eql(u8, rest, "attn.rel_l2_clip.scale")) break :blk "self_attn.rel_l2_clip.scale";
+        if (std.mem.eql(u8, rest, "attn.rel_logits_proj.proj")) break :blk "self_attn.rel_logits_proj.proj";
+        if (std.mem.eql(u8, rest, "mlp.gate.weight")) break :blk "mlp.gate.weight";
+        if (std.mem.eql(u8, rest, "mlp.gate.bias")) break :blk "mlp.gate.e_score_correction_bias";
+        if (std.mem.eql(u8, rest, "mlp.experts.w13_weight")) break :blk "mlp.experts.gate_up_proj.weight";
+        if (std.mem.eql(u8, rest, "mlp.experts.w13_weight_scale")) break :blk "mlp.experts.gate_up_proj.scales";
+        if (std.mem.eql(u8, rest, "mlp.experts.w13_weight_amax")) break :blk "mlp.experts.gate_up_proj.global_scale";
+        if (std.mem.eql(u8, rest, "mlp.experts.w2_weight")) break :blk "mlp.experts.down_proj.weight";
+        if (std.mem.eql(u8, rest, "mlp.experts.w2_weight_scale")) break :blk "mlp.experts.down_proj.scales";
+        if (std.mem.eql(u8, rest, "mlp.experts.w2_weight_amax")) break :blk "mlp.experts.down_proj.global_scale";
+        if (std.mem.startsWith(u8, rest, "controllers.")) {
+            const c_rest = rest["controllers.".len..];
+            const c_dot = std.mem.indexOfScalar(u8, c_rest, '.') orelse return error.UnexpectedOfficialTensorName;
+            const stem = c_rest[0..c_dot];
+            const field = c_rest[c_dot + 1 ..];
+            const mlx_stem = if (std.mem.eql(u8, stem, "attn")) "q" else stem;
+            const mlx_field = if (std.mem.eql(u8, field, "down_weight"))
+                "down_proj.weight"
+            else if (std.mem.eql(u8, field, "forget_weight"))
+                "forget_gate_proj.weight"
+            else if (std.mem.eql(u8, field, "gain_weight"))
+                "message_gate_proj.weight"
+            else
+                return error.UnexpectedOfficialTensorName;
+            break :blk try std.fmt.allocPrint(a, "{s}_message_gate.{s}", .{ mlx_stem, mlx_field });
+        }
+        return error.UnexpectedOfficialTensorName;
+    };
+    return std.fmt.allocPrint(a, "model.language_model.layers.{s}.{s}", .{ layer, suffix });
+}
+
+fn stDtypeStr(dt: @import("weights").st.DType) []const u8 {
+    return switch (dt) {
+        .f32 => "F32",
+        .f16 => "F16",
+        .bf16 => "BF16",
+        .u8 => "U8",
+        .u32 => "U32",
+        .f8_e4m3 => "F8_E4M3",
+    };
+}
+
+fn appendSafetensorsEntry(
+    a: std.mem.Allocator,
+    header: *std.ArrayList(u8),
+    data: *std.ArrayList(u8),
+    first: *bool,
+    name: []const u8,
+    dtype: []const u8,
+    shape: []const usize,
+    raw_bytes: []const u8,
+) !void {
+    const off = data.items.len;
+    try data.appendSlice(a, raw_bytes);
+    try header.appendSlice(a, try std.fmt.allocPrint(a, "{s}\"{s}\":{{\"dtype\":\"{s}\",\"shape\":[", .{ if (first.*) "" else ",", name, dtype }));
+    first.* = false;
+    for (shape, 0..) |dim, j| try header.appendSlice(a, try std.fmt.allocPrint(a, "{s}{d}", .{ if (j == 0) "" else ",", dim }));
+    try header.appendSlice(a, try std.fmt.allocPrint(a, "],\"data_offsets\":[{d},{d}]}}", .{ off, data.items.len }));
+}
+
+fn storeHasPtr(context: *const anyopaque, name: []const u8) bool {
+    const store: *const @import("weights").Store = @ptrCast(@alignCast(context));
+    return (store.find(name) catch return false) != null;
+}
+
+test "MLX layout Inkling fixture matches official layout bit-for-bit" {
+    const gpa = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var c = try parse(a, test_config);
+    c.hidden = 128;
+    c.intermediate = 128;
+    c.heads = 2;
+    c.kv_heads = 1;
+    c.head_dim = 8;
+    c.rel_dim = 4;
+    c.rel_extent = 4;
+    c.window = 4;
+    c.log_scaling_floor = 3;
+    c.vocab = 16;
+    c.unpadded_vocab = 14;
+    c.eos = try a.dupe(u32, &.{13});
+    c.gate_rank = 4;
+    c.max_context = 16;
+
+    var p_off = try lowerWithOptions(gpa, c, .{ .layout = .official });
+    defer p_off.deinit();
+
+    var tmp_off = "/tmp/nano-inkling-off-XXXXXX".*;
+    const dir_off = std.mem.span(mkdtemp(&tmp_off) orelse return error.TempDirectoryFailed);
+    defer _ = rmdir(dir_off);
+    const off_path = try std.fmt.allocPrintSentinel(a, "{s}/model.safetensors", .{dir_off}, 0);
+    defer _ = unlink(off_path);
+    try writeFixture(a, &p_off, off_path);
+
+    var tmp_mlx = "/tmp/nano-inkling-mlx-XXXXXX".*;
+    const dir_mlx = std.mem.span(mkdtemp(&tmp_mlx) orelse return error.TempDirectoryFailed);
+    defer _ = rmdir(dir_mlx);
+    const mlx_path = try std.fmt.allocPrintSentinel(a, "{s}/model.safetensors", .{dir_mlx}, 0);
+    defer _ = unlink(mlx_path);
+
+    // Convert official safetensors fixture -> MLX layout safetensors fixture.
+    {
+        const raw = try @import("loader.zig").readFile(a, off_path);
+        var hdr = try @import("weights").st.Header.parse(a, raw);
+        defer hdr.deinit();
+
+        var out_hdr: std.ArrayList(u8) = .empty;
+        var out_data: std.ArrayList(u8) = .empty;
+        try out_hdr.append(a, '{');
+        var first = true;
+
+        const q_t = hdr.get("model.llm.middle_cycle_cross_pass_queries").?;
+        const kv_t = hdr.get("model.llm.middle_cycle_cross_pass_kv_queries").?;
+        const loop_len = c.loop_end - c.loop_start;
+        const row_bytes = @as(usize, c.hidden) * 4;
+        const msg_bytes = try a.alloc(u8, @as(usize, loop_len) * 4 * row_bytes);
+        for (0..loop_len) |local| {
+            @memcpy(msg_bytes[(local * 4 + 0) * row_bytes ..][0..row_bytes], raw[q_t.offset + (2 * local + 0) * row_bytes ..][0..row_bytes]);
+            @memcpy(msg_bytes[(local * 4 + 1) * row_bytes ..][0..row_bytes], raw[kv_t.offset + (2 * local + 0) * row_bytes ..][0..row_bytes]);
+            @memcpy(msg_bytes[(local * 4 + 2) * row_bytes ..][0..row_bytes], raw[kv_t.offset + (2 * local + 1) * row_bytes ..][0..row_bytes]);
+            @memcpy(msg_bytes[(local * 4 + 3) * row_bytes ..][0..row_bytes], raw[q_t.offset + (2 * local + 1) * row_bytes ..][0..row_bytes]);
+        }
+        try appendSafetensorsEntry(a, &out_hdr, &out_data, &first, "model.language_model.message_input.query", "F32", &.{ loop_len, 4, c.hidden }, msg_bytes);
+
+        for (p_off.weights) |w| {
+            if (std.mem.eql(u8, w.name, "model.llm.middle_cycle_cross_pass_queries") or
+                std.mem.eql(u8, w.name, "model.llm.middle_cycle_cross_pass_kv_queries") or
+                std.mem.endsWith(u8, w.name, "_outer_scale_denominator")) continue;
+            const t = hdr.get(w.name).?;
+            const t_bytes = raw[t.offset .. t.offset + t.len];
+            const mlx_name = try officialToMlxName(a, w.name);
+            if (std.mem.endsWith(u8, w.name, "_amax")) {
+                const denom_name = try std.fmt.allocPrint(a, "{s}_outer_scale_denominator", .{w.name[0 .. w.name.len - "_amax".len]});
+                const dt = hdr.get(denom_name).?;
+                const denom = @as(f32, @bitCast(std.mem.readInt(u32, raw[dt.offset..][0..4], .little)));
+                const scaled = try a.alloc(u8, t.len);
+                const elems = t.len / 4;
+                for (0..elems) |ei| {
+                    const amax = @as(f32, @bitCast(std.mem.readInt(u32, t_bytes[ei * 4 ..][0..4], .little)));
+                    const gs = amax * (packed_weights.mlx_nvfp4_scale / denom);
+                    std.mem.writeInt(u32, scaled[ei * 4 ..][0..4], @bitCast(gs), .little);
+                }
+                try appendSafetensorsEntry(a, &out_hdr, &out_data, &first, mlx_name, "F32", t.shape, scaled);
+            } else if (std.mem.endsWith(u8, w.name, ".w13_weight") or std.mem.endsWith(u8, w.name, ".w2_weight")) {
+                var new_shape = try a.dupe(usize, t.shape);
+                new_shape[new_shape.len - 1] /= 4;
+                try appendSafetensorsEntry(a, &out_hdr, &out_data, &first, mlx_name, "U32", new_shape, t_bytes);
+            } else if (std.mem.endsWith(u8, w.name, "_weight_scale")) {
+                try appendSafetensorsEntry(a, &out_hdr, &out_data, &first, mlx_name, "U8", t.shape, t_bytes);
+            } else if (std.mem.endsWith(u8, w.name, "sconv.weight")) {
+                const new_shape = [_]usize{ t.shape[0], t.shape[2], t.shape[1] };
+                try appendSafetensorsEntry(a, &out_hdr, &out_data, &first, mlx_name, stDtypeStr(t.dtype), &new_shape, t_bytes);
+            } else {
+                try appendSafetensorsEntry(a, &out_hdr, &out_data, &first, mlx_name, stDtypeStr(t.dtype), t.shape, t_bytes);
+            }
+        }
+        try out_hdr.append(a, '}');
+        while (out_hdr.items.len % 8 != 0) try out_hdr.append(a, ' ');
+        var prefix: [8]u8 = undefined;
+        std.mem.writeInt(u64, &prefix, out_hdr.items.len, .little);
+        try @import("io.zig").writeFile(a, mlx_path, try std.mem.concat(a, u8, &.{ &prefix, out_hdr.items, out_data.items }));
+    }
+
+    const ctx = try @import("gpu.zig").open();
+    defer ctx.deinit();
+    var store_off = try @import("weights").Store.init(a, ctx, dir_off, 0);
+    defer store_off.deinit();
+    var store_mlx = try @import("weights").Store.init(a, ctx, dir_mlx, 0);
+    defer store_mlx.deinit();
+
+    const detected = try detectLayout(.{ .context = &store_mlx, .has = storeHasPtr });
+    try std.testing.expectEqual(Layout.mlx, detected);
+    var p_mlx = try lowerWithOptions(gpa, c, .{ .layout = detected });
+    defer p_mlx.deinit();
+
+    const Engine = @import("exec.zig").Engine;
+    var eng_off = try Engine.init(gpa, &p_off, ctx, &store_off, .{ .batch = 8 }, 16);
+    defer eng_off.deinit();
+    var eng_mlx = try Engine.init(gpa, &p_mlx, ctx, &store_mlx, .{ .batch = 8 }, 16);
+    defer eng_mlx.deinit();
+
+    const tokens = [_]u32{ 1, 4, 11, 2, 3, 6, 9, 1 };
+    try eng_off.forward(tokens[0..6], 0);
+    try eng_mlx.forward(tokens[0..6], 0);
+    for (0..6) |r| {
+        try std.testing.expectEqualSlices(f32, try eng_off.logits(@intCast(r)), try eng_mlx.logits(@intCast(r)));
+    }
+    try eng_off.forward(tokens[6..7], 0);
+    try eng_mlx.forward(tokens[6..7], 0);
+    try std.testing.expectEqualSlices(f32, try eng_off.logits(0), try eng_mlx.logits(0));
+    try eng_off.forward(tokens[7..8], 0);
+    try eng_mlx.forward(tokens[7..8], 0);
+    try std.testing.expectEqualSlices(f32, try eng_off.logits(0), try eng_mlx.logits(0));
+}
+
+fn appendQuantizedMlxWeight(
+    a: std.mem.Allocator,
+    hdr: *std.ArrayList(u8),
+    data: *std.ArrayList(u8),
+    first: *bool,
+    name: []const u8,
+    rows: usize,
+    cols: usize,
+    group_size: usize,
+    seed: usize,
+) !void {
+    const groups = cols / group_size;
+    const words_per_row = cols / 8;
+    const w_bytes = try a.alloc(u8, rows * words_per_row * 4);
+    const s_bytes = try a.alloc(u8, rows * groups * 2);
+    const b_bytes = try a.alloc(u8, rows * groups * 2);
+    for (0..rows) |r| {
+        for (0..words_per_row) |w_i| {
+            var word: u32 = 0;
+            for (0..8) |nib| {
+                const col = w_i * 8 + nib;
+                const code: u32 = @intCast((r * 5 + col * 3 + seed) % 16);
+                word |= code << @intCast(nib * 4);
+            }
+            std.mem.writeInt(u32, w_bytes[(r * words_per_row + w_i) * 4 ..][0..4], word, .little);
+        }
+        for (0..groups) |g| {
+            const sc: f32 = 0.015625;
+            const bi: f32 = -0.125;
+            std.mem.writeInt(u16, s_bytes[(r * groups + g) * 2 ..][0..2], @truncate(@as(u32, @bitCast(sc)) >> 16), .little);
+            std.mem.writeInt(u16, b_bytes[(r * groups + g) * 2 ..][0..2], @truncate(@as(u32, @bitCast(bi)) >> 16), .little);
+        }
+    }
+    const prefix = name[0 .. name.len - ".weight".len];
+    try appendSafetensorsEntry(a, hdr, data, first, name, "U32", &.{ rows, words_per_row }, w_bytes);
+    try appendSafetensorsEntry(a, hdr, data, first, try std.fmt.allocPrint(a, "{s}.scales", .{prefix}), "BF16", &.{ rows, groups }, s_bytes);
+    try appendSafetensorsEntry(a, hdr, data, first, try std.fmt.allocPrint(a, "{s}.biases", .{prefix}), "BF16", &.{ rows, groups }, b_bytes);
+}
+
+test "quantized MLX 4-bit Inkling fixture runs under reference and inkling presets" {
+    const gpa = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var c = try parse(a, test_config);
+    c.hidden = 128;
+    c.intermediate = 128;
+    c.heads = 4;
+    c.kv_heads = 2;
+    c.head_dim = 32;
+    c.rel_dim = 16;
+    c.rel_extent = 4;
+    c.window = 4;
+    c.log_scaling_floor = 3;
+    c.vocab = 16;
+    c.unpadded_vocab = 14;
+    c.eos = try a.dupe(u32, &.{13});
+    c.gate_rank = 4;
+    c.max_context = 16;
+
+    var p = try lowerWithOptions(gpa, c, .{ .layout = .mlx });
+    defer p.deinit();
+
+    var tmp = "/tmp/nano-inkling-q4-XXXXXX".*;
+    const dir = std.mem.span(mkdtemp(&tmp) orelse return error.TempDirectoryFailed);
+    defer _ = rmdir(dir);
+    const path = try std.fmt.allocPrintSentinel(a, "{s}/model.safetensors", .{dir}, 0);
+    defer _ = unlink(path);
+
+    {
+        var hdr: std.ArrayList(u8) = .empty;
+        var data: std.ArrayList(u8) = .empty;
+        try hdr.append(a, '{');
+        var first = true;
+        for (p.weights, 0..) |w, i| {
+            const is_q4 = std.mem.eql(u8, w.name, "model.language_model.embed_tokens.weight") or
+                std.mem.eql(u8, w.name, "lm_head.weight") or
+                (std.mem.indexOf(u8, w.name, ".self_attn.") != null and std.mem.endsWith(u8, w.name, "_proj.weight"));
+            if (is_q4) {
+                try appendQuantizedMlxWeight(a, &hdr, &data, &first, w.name, w.shape[0], w.shape[1], 64, i + 1);
+                continue;
+            }
+            const is_f32 = (w.raw_dtype != null and w.raw_dtype.? == .f32) or
+                std.mem.endsWith(u8, w.name, "e_score_correction_bias") or
+                std.mem.endsWith(u8, w.name, ".query") or
+                std.mem.endsWith(u8, w.name, ".mlp.gate.weight") or
+                std.mem.endsWith(u8, w.name, ".forget_gate_proj.weight") or
+                std.mem.endsWith(u8, w.name, ".message_gate_proj.weight");
+            var count: usize = 1;
+            for (w.shape) |dim| count *= dim;
+            if (w.raw_dtype) |rt| {
+                const elem_bytes: usize = switch (rt) {
+                    .u8 => 1,
+                    .u32 => 4,
+                    .f32 => 4,
+                    .f8_e4m3 => 1,
+                };
+                const buf = try a.alloc(u8, count * elem_bytes);
+                if (rt == .f32) {
+                    for (0..count) |j| std.mem.writeInt(u32, buf[j * 4 ..][0..4], @bitCast(packed_weights.mlx_nvfp4_scale), .little);
+                    try appendSafetensorsEntry(a, &hdr, &data, &first, w.name, "F32", w.shape, buf);
+                } else if (rt == .u8) {
+                    @memset(buf, if (isNvfp4ScaleWeight(&p, @intCast(i))) @as(u8, 0x18) else 125);
+                    try appendSafetensorsEntry(a, &hdr, &data, &first, w.name, "U8", w.shape, buf);
+                } else {
+                    const values = [_]u8{ 0x18, 0x1a, 0x9c, 0x00, 0x21, 0xa0, 0x02 };
+                    for (0..buf.len) |bi| buf[bi] = values[(bi + bi / 32 + i) % values.len];
+                    try appendSafetensorsEntry(a, &hdr, &data, &first, w.name, "U32", w.shape, buf);
+                }
+            } else if (is_f32) {
+                const buf = try a.alloc(u8, count * 4);
+                for (0..count) |j| {
+                    const v = @as(f32, @floatFromInt(@as(i32, @intCast((j * 11 + j / 32 + i * 17) % 19)) - 9)) / 128;
+                    std.mem.writeInt(u32, buf[j * 4 ..][0..4], @bitCast(v), .little);
+                }
+                try appendSafetensorsEntry(a, &hdr, &data, &first, w.name, "F32", w.shape, buf);
+            } else {
+                const buf = try a.alloc(u8, count * 2);
+                const unit_weight = std.mem.endsWith(u8, w.name, "norm.weight") or std.mem.endsWith(u8, w.name, "clip.scale");
+                for (0..count) |j| {
+                    const varied = @as(f32, @floatFromInt(@as(i32, @intCast((j * 11 + j / 32 + i * 17) % 19)) - 9)) / 128;
+                    const v: f32 = if (unit_weight) 1 + varied else varied;
+                    std.mem.writeInt(u16, buf[j * 2 ..][0..2], @truncate(@as(u32, @bitCast(v)) >> 16), .little);
+                }
+                try appendSafetensorsEntry(a, &hdr, &data, &first, w.name, "BF16", w.shape, buf);
+            }
+        }
+        try hdr.append(a, '}');
+        while (hdr.items.len % 8 != 0) try hdr.append(a, ' ');
+        var prefix: [8]u8 = undefined;
+        std.mem.writeInt(u64, &prefix, hdr.items.len, .little);
+        try @import("io.zig").writeFile(a, path, try std.mem.concat(a, u8, &.{ &prefix, hdr.items, data.items }));
+    }
+
+    const qcfg = "{\"model_type\":\"inkling2_loop\",\"quantization\":{\"group_size\":64,\"bits\":4,\"mode\":\"affine\"}}";
+    const group_size = try @import("exec.zig").quantGroup(a, qcfg);
+    try std.testing.expectEqual(@as(u32, 64), group_size);
+
+    const ctx = try @import("gpu.zig").open();
+    defer ctx.deinit();
+    var store = try @import("weights").Store.init(a, ctx, dir, group_size);
+    defer store.deinit();
+    try std.testing.expectEqual(Layout.mlx, try detectLayout(.{ .context = &store, .has = storeHasPtr }));
+
+    const Engine = @import("exec.zig").Engine;
+    var ref_eng = try Engine.init(gpa, &p, ctx, &store, .{ .batch = 8 }, 16);
+    defer ref_eng.deinit();
+
+    var ink_knobs = try @import("knobs.zig").Knobs.parseJson(a, @import("presets.zig").inkling);
+    ink_knobs.batch = 8;
+    var ink_eng = try Engine.init(gpa, &p, ctx, &store, ink_knobs, 16);
+    defer ink_eng.deinit();
+    try std.testing.expect(ink_eng.x2prep != null);
+
+    const tokens = [_]u32{ 1, 4, 11, 2, 3, 6, 9, 1 };
+    try ref_eng.forward(tokens[0..6], 5);
+    try ink_eng.forward(tokens[0..6], 5);
+    try std.testing.expectEqual(try ref_eng.next(5), try ink_eng.next(5));
+    const ref_pf = try ref_eng.logits(5);
+    const ink_pf = try ink_eng.logits(5);
+    for (ref_pf, ink_pf) |r_v, i_v| {
+        try std.testing.expect(std.math.isFinite(i_v));
+        try std.testing.expectApproxEqAbs(r_v, i_v, 0.25);
+    }
+
+    try ref_eng.forward(tokens[6..7], 0);
+    try ink_eng.forward(tokens[6..7], 0);
+    try std.testing.expectEqual(try ref_eng.next(0), try ink_eng.next(0));
+    const ref_dec1 = try ref_eng.logits(0);
+    const ink_dec1 = try ink_eng.logits(0);
+    for (ref_dec1, ink_dec1) |r_v, i_v| {
+        try std.testing.expect(std.math.isFinite(i_v));
+        try std.testing.expectApproxEqAbs(r_v, i_v, 0.25);
+    }
+
+    try ref_eng.forward(tokens[7..8], 0);
+    try ink_eng.forward(tokens[7..8], 0);
+    try std.testing.expectEqual(try ref_eng.next(0), try ink_eng.next(0));
 }

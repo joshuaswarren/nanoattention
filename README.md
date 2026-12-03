@@ -27,7 +27,7 @@ Download the [LFM3 4-bit checkpoint](https://huggingface.co/LiquidAI/LFM3-1.7B-M
 ./nano run /path/to/LFM3-1.7B-MLX-4bit "Why is the sky blue?"
 ```
 
-Use `./nano chat` with the same directory for an interactive session. For image prompts, use the [Inkling 2 Mini checkpoint](https://huggingface.co/thinkingmachines/Inkling-2-Mini) and pass `--image photo.jpg` to `./nano run`. For Recursive Flint, provide a JSON array of input token IDs and the [tested INT4 checkpoint](https://codegraff.com/flint).
+Use `./nano chat` with the same directory for an interactive session. For image prompts or MLX 4-bit Inkling checkpoints, use the [Inkling 2 Mini checkpoint](https://huggingface.co/thinkingmachines/Inkling-2-Mini) (or an `mlx-lm` export such as `mlx-community/Inkling-2-Mini-4bit`) and pass `--image photo.jpg` to `./nano run`. For Recursive Flint, provide a JSON array of input token IDs and the [tested INT4 checkpoint](https://codegraff.com/flint).
 
 ```sh
 ./nano flint generate /path/to/flint-int4 --tokens-file prompt.json --max-tokens 32

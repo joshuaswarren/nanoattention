@@ -1923,6 +1923,8 @@ def _run_bench_one(
         cmd.extend(["--decode-mode", "greedy"])
     if knobs_path is not None:
         cmd.extend(["--knobs", str(knobs_path)])
+    else:
+        cmd.extend(["--knobs", "reference"])
     cmd.extend(config_flags)
     for kv in knob_overrides:
         cmd.extend(["--knob", kv])

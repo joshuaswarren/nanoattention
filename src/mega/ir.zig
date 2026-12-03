@@ -59,12 +59,12 @@ pub const State = struct {
     }
 };
 
-pub const RawWeightDType = enum(u8) { u8, f8_e4m3, f32 };
+pub const RawWeightDType = enum(u8) { u8, u32, f8_e4m3, f32 };
 
 pub const PackedProjection = struct {
     payload: WeightId,
     scales: WeightId,
-    /// Both present for NVFP4; both absent for MXFP8.
+    /// Present for NVFP4 (denominator present in official layout, null in MLX layout); both absent for MXFP8.
     amax: ?WeightId = null,
     denominator: ?WeightId = null,
 };
@@ -507,13 +507,23 @@ pub const Program = struct {
     fn checkPackedProjection(self: Program, bank: PackedProjection, experts: u32, n: usize, k: u32) !void {
         if (bank.amax) |amax| {
             if (k % 16 != 0) return error.InvalidPackedProjection;
-            try self.checkPackedTensor(bank.payload, .u8, &.{ experts, n, k / 2 });
-            try self.checkPackedTensor(bank.scales, .f8_e4m3, &.{ experts, n, k / 16 });
             try self.checkPackedTensor(amax, .f32, &.{experts});
-            try self.checkPackedTensor(bank.denominator orelse return error.InvalidPackedProjection, .f32, &.{1});
+            if (bank.denominator) |denom| {
+                try self.checkPackedTensor(bank.payload, .u8, &.{ experts, n, k / 2 });
+                try self.checkPackedTensor(bank.scales, .f8_e4m3, &.{ experts, n, k / 16 });
+                try self.checkPackedTensor(denom, .f32, &.{1});
+            } else {
+                try self.checkPackedTensor(bank.payload, .u32, &.{ experts, n, k / 8 });
+                try self.checkPackedTensor(bank.scales, .u8, &.{ experts, n, k / 16 });
+            }
         } else {
             if (bank.denominator != null or k % 32 != 0) return error.InvalidPackedProjection;
-            try self.checkPackedTensor(bank.payload, .f8_e4m3, &.{ experts, n, k });
+            const payload = try self.weight(bank.payload);
+            if (payload.raw_dtype == .u32) {
+                try self.checkPackedTensor(bank.payload, .u32, &.{ experts, n, k / 4 });
+            } else {
+                try self.checkPackedTensor(bank.payload, .f8_e4m3, &.{ experts, n, k });
+            }
             try self.checkPackedTensor(bank.scales, .u8, &.{ experts, n, k / 32 });
         }
     }

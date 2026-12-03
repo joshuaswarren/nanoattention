@@ -26,6 +26,7 @@ pub const Input = struct {
     /// split into host encoding, finish-to-completion wait, command GPU time and
     /// the rest (read-back and loop), as one JSON line.
     decode_detail: bool = false,
+    preset: []const u8 = "reference",
 };
 
 const Workload = struct { bos: u32, code: []const u32, decode: []const u32 };
@@ -187,6 +188,7 @@ pub fn runWithDraft(engine: *exec.Engine, a: std.mem.Allocator, input: Input, kn
         .type = "nano_bench",
         .version = 1,
         .model_type = engine.program.meta.model_type,
+        .preset = input.preset,
         .prompt_tokens = input.prompt_tokens,
         .decode_tokens = input.decode_tokens,
         .repeats = input.repeats,

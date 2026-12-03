@@ -140,7 +140,7 @@ If the gate gives up before the host opens it, the embedding sees a stale genera
 
 **Two tiers.** The exact tier admits a candidate only if its logits are bit-identical to the pinned reference executor's (decode and batched ingestion). The `mlx-arith` tier (`docs/QD.md`) admits prefill candidates whose kernels are bit-identical ports of stock MLX's batched kernels (checked against MLX by `tools/nano_mlx_ops.py check`) and which meet the goldens' float32 gate end to end with identical greedy tokens; they live in their own cells (families `mlx-*`). Decode is exact in both. Exact stays the default; `docs/MLX-PREFILL.md` describes what stock MLX does and what the ports match.
 
-`nano bench CHECKPOINT --prompt-tokens N --decode-tokens 256 --repeats 3 [--bench-tokens F]` reports, as one JSON line, prefill and decode tokens a second (one untimed warm-up run, then the repeats from a reset state; medians; loading excluded; decode is teacher-forced with the GPU argmax read back every token), the per-repeat seconds, forwards, dispatches per prefill forward and per decode token, and a prediction checksum that must be equal across repeats. Add `--decode-mode greedy` to feed each argmax back as the next input; it runs a fixed step count without stopping at EOS. `tools/nano_bench.py tokens` writes the stock-MLX baseline's exact workload (BOS + `tools/benchmark.py`'s code continuation, and its 256 decode ids) and checks it against `benchmarks/lfm3-mlx-baseline.json`; `nano_bench.py run` runs one guarded process per length.
+`nano bench CHECKPOINT --prompt-tokens N --decode-tokens 256 --repeats 3 [--bench-tokens F]` reports, as one JSON line, the active `"preset"`, prefill and decode tokens a second (one untimed warm-up run, then the repeats from a reset state; medians; loading excluded; decode is teacher-forced with the GPU argmax read back every token), the per-repeat seconds, forwards, dispatches per prefill forward and per decode token, and a prediction checksum that must be equal across repeats. When `--knobs` is omitted, `nano bench` auto-selects each model's tuned preset (`inkling` for `inkling2_loop`, `exact` / `lfm-ios` for `lfm3`/`lfm2`, `qwen38` for `qwen3_5*`); `--knobs` accepts either a preset name (`reference`, `exact`, `mlx-prefill`, `inkling`, `qwen38`, `lfm-ios`) or a JSON file path (`--knobs reference` runs the unoptimized reference executor, which `eval`/`session`/`generate`/`encode` still use by default). Add `--decode-mode greedy` to feed each argmax back as the next input; it runs a fixed step count without stopping at EOS. `tools/nano_bench.py tokens` writes the stock-MLX baseline's exact workload (BOS + `tools/benchmark.py`'s code continuation, and its 256 decode ids) and checks it against `benchmarks/lfm3-mlx-baseline.json`; `nano_bench.py run` runs one guarded process per length.
 
 `tools/nano_qd.py` maintains the archive in `$NANO_WORK/qd/lfm3/` (a copy of the LFM3 search's archive is in `benchmarks/lfm3-qd/`):
 
@@ -194,8 +194,13 @@ Honest estimate: the front end (`flint.zig`, about 300 lines) plus these four op
 `src/mega/inkling2_loop.zig` lowers the released `inkling2_loop` text graph into
 48 visits over 24 physical layers. Each visit has separate KV and convolution
 state; repeated core visits share weights. The executor reads the original
-NVFP4/MXFP8 expert weights in place. `nano` has no MLX dependency; MLX is the
-independent reference used by `tools/nano_inkling_verify.py`.
+NVFP4/MXFP8 expert weights in place and auto-detects both the official
+`thinkingmachines/Inkling-2-Mini` layout (`model.llm.*`) and `mlx-lm` exports
+such as `mlx-community/Inkling-2-Mini-4bit` (`model.language_model.*` with
+affine 4/8-bit dense weights and `U32`-packed NVFP4/MXFP8 experts using
+`global_scale`), while rejecting split-MLP `language_model.model.*` exports with
+a diagnostic error. `nano` has no MLX dependency; MLX is the independent
+reference used by `tools/nano_inkling_verify.py`.
 
 Verified with the original `thinkingmachines/Inkling-2-Mini` checkpoint at
 `ed40e7da625f594fc9c4990f5f66be24873c22d7`: `nano inspect` bound all 822 text

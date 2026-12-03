@@ -16,14 +16,12 @@ const dflash2 = @import("dflash2.zig");
 const inkling2_loop = @import("inkling2_loop.zig");
 const inkling_vision = @import("inkling_vision.zig");
 const io = @import("io.zig");
+const presets = @import("presets.zig");
 const Knobs = @import("knobs.zig").Knobs;
 const metal = @import("weights").metal;
 const Allocator = std.mem.Allocator;
 
 pub const version = "0.3.6.1";
-const exact_preset = @embedFile("presets/exact.json");
-const mlx_preset = @embedFile("presets/mlx-prefill.json");
-const inkling_preset = @embedFile("presets/inkling.json");
 
 extern "c" fn isatty(c_int) c_int;
 extern "c" fn read(c_int, [*]u8, usize) isize;
@@ -863,19 +861,23 @@ const Engine = struct {
 };
 
 fn knobsFor(ctx: *Context, dir: []const u8, o: *const Options) !Knobs {
-    var preset_bytes: []const u8 = if (o.prefill == .mlx) mlx_preset else exact_preset;
+    var preset_bytes: []const u8 = if (o.prefill == .mlx) presets.mlx_prefill else presets.exact;
     if (o.knobs_file == null) {
         const cfg_path = try std.fs.path.join(ctx.a, &.{ dir, "config.json" });
         if (loader.readFile(ctx.a, cfg_path)) |cfg| {
             if (exec.modelType(ctx.a, cfg)) |mt| {
-                if (std.mem.eql(u8, mt, "inkling2_loop")) preset_bytes = inkling_preset;
+                if (std.mem.eql(u8, mt, "inkling2_loop")) {
+                    preset_bytes = presets.inkling;
+                } else if (std.mem.eql(u8, mt, "qwen3_5") or std.mem.eql(u8, mt, "qwen3_5_text")) {
+                    preset_bytes = presets.qwen38;
+                }
             } else |_| {}
         } else |_| {}
     }
-    var knobs = if (o.knobs_file) |path|
-        Knobs.parseJson(ctx.a, loader.readFile(ctx.a, path) catch return fail("cannot read {s}", .{path})) catch |err| return fail("{s}: {s}", .{ path, @errorName(err) })
-    else
-        try Knobs.parseJson(ctx.a, preset_bytes);
+    var knobs = if (o.knobs_file) |path| blk: {
+        const json_bytes = presets.byName(path) orelse (loader.readFile(ctx.a, path) catch return fail("cannot read {s}", .{path}));
+        break :blk Knobs.parseJson(ctx.a, json_bytes) catch |err| return fail("{s}: {s}", .{ path, @errorName(err) });
+    } else try Knobs.parseJson(ctx.a, preset_bytes);
     for (o.knob_flags.items) |value| {
         const eq = std.mem.indexOfScalar(u8, value, '=') orelse return usageError("--knob takes name=value, got \"{s}\"", .{value});
         knobs.set(value[0..eq], value[eq + 1 ..]) catch |err| return fail("--knob {s}: {s}", .{ value, @errorName(err) });
@@ -1334,7 +1336,7 @@ test "options: model-free parsing, values, unknown options" {
 test "the embedded presets are valid knob sets" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
-    _ = try Knobs.parseJson(arena.allocator(), exact_preset);
-    _ = try Knobs.parseJson(arena.allocator(), mlx_preset);
-    _ = try Knobs.parseJson(arena.allocator(), inkling_preset);
+    _ = try Knobs.parseJson(arena.allocator(), presets.exact);
+    _ = try Knobs.parseJson(arena.allocator(), presets.mlx_prefill);
+    _ = try Knobs.parseJson(arena.allocator(), presets.inkling);
 }
