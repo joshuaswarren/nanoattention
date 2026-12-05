@@ -98,8 +98,11 @@ pub fn build(b: *std.Build) void {
     // metal2vk checkout (host/m2v-host: include/ + target/{debug,release});
     // needed on Linux for src/metal_linux.c.
     const m2v = b.option([]const u8, "m2v", "metal2vk m2v-host dir (Linux)") orelse
-        (std.posix.getenv("M2V_HOST") orelse
-            b.pathJoin(&.{ std.posix.getenv("HOME") orelse "/tmp", "src/metal2vk/host/m2v-host" }));
+        blk: {
+            if (std.c.getenv("M2V_HOST")) |v| break :blk std.mem.span(v);
+            const home = std.mem.span(std.c.getenv("HOME") orelse break :blk "/tmp/m2v-host");
+            break :blk b.pathJoin(&.{ home, "src/metal2vk/host/m2v-host" });
+        };
     const sdk: ?[]const u8 = if (b.option([]const u8, "sdk", "Apple SDK path for non-native target builds")) |s|
         s
     else if (!target.query.isNative())
