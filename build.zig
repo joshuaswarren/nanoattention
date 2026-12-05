@@ -26,8 +26,9 @@ fn addVulkanBridge(b: *std.Build, module: *std.Build.Module, m2v: []const u8) vo
     module.addCSourceFile(.{ .file = b.path("src/image_linux.c"), .flags = flags });
     module.addIncludePath(.{ .cwd_relative = b.pathJoin(&.{ m2v, "include" }) });
     module.addIncludePath(b.path("src")); // vendored stb_image.h
-    module.addLibraryPath(.{ .cwd_relative = b.pathJoin(&.{ m2v, "target/release" }) });
-    module.addLibraryPath(.{ .cwd_relative = b.pathJoin(&.{ m2v, "target/debug" }) });
+    // Cargo workspace layout: target/ sits at the workspace root, one up from m2v-host.
+    module.addLibraryPath(.{ .cwd_relative = b.pathJoin(&.{ m2v, "..", "target", "release" }) });
+    module.addLibraryPath(.{ .cwd_relative = b.pathJoin(&.{ m2v, "..", "target", "debug" }) });
     module.linkSystemLibrary("metal2vk", .{});
     module.linkSystemLibrary("vulkan", .{});
 }
@@ -69,8 +70,8 @@ fn addSmokeExe(
     smoke_mod.linkLibrary(nano_lib);
     if (target.result.os.tag == .linux) {
         smoke_mod.addIncludePath(.{ .cwd_relative = b.pathJoin(&.{ m2v, "include" }) });
-        smoke_mod.addLibraryPath(.{ .cwd_relative = b.pathJoin(&.{ m2v, "target/release" }) });
-        smoke_mod.addLibraryPath(.{ .cwd_relative = b.pathJoin(&.{ m2v, "target/debug" }) });
+        smoke_mod.addLibraryPath(.{ .cwd_relative = b.pathJoin(&.{ m2v, "..", "target", "release" }) });
+        smoke_mod.addLibraryPath(.{ .cwd_relative = b.pathJoin(&.{ m2v, "..", "target", "debug" }) });
         smoke_mod.linkSystemLibrary("metal2vk", .{});
         smoke_mod.linkSystemLibrary("vulkan", .{});
         addBlas(smoke_mod, target);
@@ -109,6 +110,9 @@ pub fn build(b: *std.Build) void {
     const proofs = b.addSystemCommand(&.{"python3"});
     proofs.addFileArg(b.path("tools/check_resident_proofs.py"));
     b.step("proofs", "Build Lean proofs and check exact Zig/Metal plan bindings").dependOn(&proofs.step);
+    // Lean proofs are a macOS dev gate; Linux targets skip it (no lake).
+    const noop_proofs = b.step("proofs-noop", "proofs placeholder for Linux builds");
+    const proofs_step: *std.Build.Step = if (is_linux_gpu) noop_proofs else &proofs.step;
 
     // nano: the model-agnostic megakernel. Shares the weights/metal/safetensors
     // files through one module so their types are identical to Flint's.
@@ -130,7 +134,7 @@ pub fn build(b: *std.Build) void {
         .imports = &.{.{ .name = "weights", .module = shared }},
     });
     const nano_lib = b.addLibrary(.{ .linkage = .static, .name = "nano", .root_module = nano_lib_module });
-    nano_lib.step.dependOn(&proofs.step);
+    nano_lib.step.dependOn(proofs_step);
     b.installArtifact(nano_lib);
     b.getInstallStep().dependOn(&b.addInstallFile(b.path("include/nano.h"), "include/nano.h").step);
 
@@ -145,10 +149,10 @@ pub fn build(b: *std.Build) void {
     if (target.result.os.tag == .ios) {
         if (target.result.abi == .simulator) {
             const nano_sim = b.addExecutable(.{ .name = "nano", .root_module = nano_module });
-            nano_sim.step.dependOn(&proofs.step);
+            nano_sim.step.dependOn(proofs_step);
             b.installArtifact(nano_sim);
             const smoke_sim = addSmokeExe(b, "nano-ios-smoke", target, optimize, sdk, nano_lib, m2v);
-            smoke_sim.step.dependOn(&proofs.step);
+            smoke_sim.step.dependOn(proofs_step);
             b.installArtifact(smoke_sim);
         }
         return;
@@ -172,7 +176,7 @@ pub fn build(b: *std.Build) void {
     });
     addBridge(b, module, sdk, m2v, is_linux_gpu);
     const exe = b.addExecutable(.{ .name = "flint", .root_module = module });
-    exe.step.dependOn(&proofs.step);
+    exe.step.dependOn(proofs_step);
     b.installArtifact(exe);
     const bench_module = b.createModule(.{
         .root_source_file = b.path("src/benchmark.zig"),
@@ -182,7 +186,7 @@ pub fn build(b: *std.Build) void {
     });
     addBridge(b, bench_module, sdk, m2v, is_linux_gpu);
     const bench = b.addExecutable(.{ .name = "flint-bench", .root_module = bench_module });
-    bench.step.dependOn(&proofs.step);
+    bench.step.dependOn(proofs_step);
     b.installArtifact(bench);
     const speculative_module = b.createModule(.{
         .root_source_file = b.path("src/speculative_bench.zig"),
@@ -192,19 +196,19 @@ pub fn build(b: *std.Build) void {
     });
     addBridge(b, speculative_module, sdk, m2v, is_linux_gpu);
     const speculative_bench = b.addExecutable(.{ .name = "flint-speculative-bench", .root_module = speculative_module });
-    speculative_bench.step.dependOn(&proofs.step);
+    speculative_bench.step.dependOn(proofs_step);
     b.installArtifact(speculative_bench);
     const nano = b.addExecutable(.{ .name = "nano", .root_module = nano_module });
-    nano.step.dependOn(&proofs.step);
+    nano.step.dependOn(proofs_step);
     const install_nano = b.addInstallArtifact(nano, .{});
     b.getInstallStep().dependOn(&install_nano.step);
     b.step("nano", "Build only zig-out/bin/nano").dependOn(&install_nano.step);
     const smoke_mac = addSmokeExe(b, "nano-c-smoke", target, optimize, sdk, nano_lib, m2v);
-    smoke_mac.step.dependOn(&proofs.step);
+    smoke_mac.step.dependOn(proofs_step);
     b.step("c-smoke", "Build native macOS C API smoke test").dependOn(&b.addInstallArtifact(smoke_mac, .{}).step);
     const test_filters = b.option([]const []const u8, "test-filter", "Run only the megakernel tests whose names contain this") orelse &.{};
     const nano_tests = b.addTest(.{ .root_module = nano_module, .filters = test_filters });
-    nano_tests.step.dependOn(&proofs.step);
+    nano_tests.step.dependOn(proofs_step);
     const run_nano_tests = b.addRunArtifact(nano_tests);
     b.step("test-mega", "Run megakernel IR, front-end, state and headless Metal kernel tests").dependOn(&run_nano_tests.step);
     // parakeet: speech to text (src/parakeet). Its own kernel library over the
@@ -268,7 +272,7 @@ pub fn build(b: *std.Build) void {
     const run_parakeet_tests = b.addRunArtifact(parakeet_tests);
     b.step("test-parakeet", "Run the Parakeet front end, decoder and headless Metal kernel tests").dependOn(&run_parakeet_tests.step);
     const tests = b.addTest(.{ .root_module = module });
-    tests.step.dependOn(&proofs.step);
+    tests.step.dependOn(proofs_step);
     const run_tests = b.addRunArtifact(tests);
     const test_step = b.step("test", "Run checkpoint and headless Metal kernel tests");
     test_step.dependOn(&run_tests.step);
