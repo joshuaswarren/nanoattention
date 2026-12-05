@@ -56,7 +56,7 @@ python3 "$M2V/sweep/flatten_single_member_structs.py" "$ll" || true
 
 spv="$out/work/$set_name.spv"
 "$CLSPV" "$ll" -o "$spv" ${M2V_CLSPV_FLAGS:-}
-"$SPIRV_VAL" "$spv"
+"$SPIRV_VAL" --target-env vulkan1.3 "$spv"
 
 json="$out/work/$set_name.json"
 python3 "$M2V/m2v-reflect.py" "$spv" > "$json"
