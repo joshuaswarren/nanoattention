@@ -1,4 +1,12 @@
 const std = @import("std");
+const builtin = @import("builtin");
+
+/// On Linux fm_open takes the path of a translated .m2vlib; env override else
+/// a file next to the working directory.
+fn libPath(env_name: [:0]const u8, fallback: [:0]const u8) [:0]const u8 {
+    return std.posix.getenv(env_name) orelse fallback;
+}
+
 extern fn fm_open([*:0]const u8) ?*anyopaque;
 extern fn fm_close(*anyopaque) void;
 extern fn fm_is_m3_ultra(*anyopaque) c_int;
@@ -122,6 +130,11 @@ pub const Context = struct {
     }
     pub fn initMatched(matched: bool) !Context {
         const source = @embedFile("kernels.metal") ++ "\n" ++ @embedFile("resident_plan.metal") ++ "\n" ++ @embedFile("row_tiling.metal") ++ "\n" ++ @embedFile("row_tiling_affine.metal") ++ "\n" ++ @embedFile("row_tiling_prepared.metal") ++ "\n" ++ @embedFile("row_tiling_prepared_fused.metal") ++ "\n" ++ @embedFile("row_tiling_fixed.metal") ++ "\n" ++ @embedFile("routing.metal") ++ "\n" ++ @embedFile("dense_matvec.metal") ++ "\n" ++ @embedFile("attention_parallel.metal") ++ "\n" ++ @embedFile("attention_split.metal") ++ "\n" ++ @embedFile("attention_ordered.metal") ++ "\n" ++ @embedFile("attention_mlx.metal") ++ "\n" ++ @embedFile("attention_mlx_wide.metal") ++ "\n" ++ @embedFile("attention_mlx_ring.metal") ++ "\n" ++ @embedFile("attention_mlx_fixed.metal") ++ "\n" ++ @embedFile("attention_gqa_reuse.metal") ++ "\n" ++ @embedFile("attention_gqa_stream.metal") ++ "\n" ++ @embedFile("attention_gqa_grouped.metal") ++ "\n" ++ @embedFile("normalization.metal") ++ "\n" ++ @embedFile("normalization_aligned.metal") ++ "\n" ++ @embedFile("normalization_prepared.metal") ++ "\n" ++ @embedFile("kv_bf16.metal") ++ "\n" ++ @embedFile("resident.metal") ++ "\n" ++ @embedFile("token_batch.metal") ++ "\n" ++ @embedFile("token_batch_attention.metal") ++ "\n" ++ @embedFile("token_batch_weight_reuse.metal") ++ "\n" ++ @embedFile("token_batch_greedy.metal") ++ "\n" ++ @embedFile("token_batch_mlp_weight_reuse.metal") ++ "\n" ++ @embedFile("row_tiling_fast_g32.metal") ++ "\n" ++ @embedFile("attention_gqa8_fast.metal");
+        // Linux: fm_open takes the translated .m2vlib path, not MSL text; the
+        // matched variant needs the blob built with -DFLINT_MLX_MATH.
+        if (builtin.os.tag == .linux) {
+            return .{ .handle = fm_open(libPath(if (matched) "NANO_FLINT_MLX_M2VLIB" else "NANO_FLINT_M2VLIB", if (matched) "./nano-flint-mlx.m2vlib" else "./nano-flint.m2vlib")) orelse return failure() };
+        }
         return .{ .handle = fm_open(if (matched) "#define FLINT_MLX_MATH 1\n" ++ source else source) orelse return failure() };
     }
     pub fn isM3Ultra(self: Context) bool {

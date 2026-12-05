@@ -317,7 +317,10 @@ static int dispatch_common(FMContext *c, const char *name, void *const *buffers,
                                           m2v_buffer_gpu_address(buffers[i])), "set buffer"))
             return 0;
     }
-    if (!m2vf(m2v_encoder_set_bytes(c->encoder, 8, params, param_size), "set params")) return 0;
+    // Nano kernels all take their POD block as [[buffer(8)]]; kernels with no
+    // POD argument (param_size 0) need no push-constant write at all.
+    if (param_size && !m2vf(m2v_encoder_set_bytes(c->encoder, 8, params, param_size), "set params"))
+        return 0;
     m2v_status s = indirect_buf
         ? m2v_encoder_dispatch_indirect(c->encoder, m2v_buffer_gpu_address(indirect_buf) + indirect_off,
                                         (uint32_t)group, 1, 1)
@@ -532,13 +535,13 @@ int fm_d2_gate(void *opaque, uint64_t value) {
     return m2vf(m2v_queue_wait_event(c->queue, c->gate_event, value), "queue wait event");
 }
 int fm_d2_signal(void *opaque, uint64_t value) {
-    (void)value;
     FMContext *c = opaque;
-    // GAP: MTLSharedEvent.signaledValue setter = host-side vkSignalSemaphore.
-    // m2v exposes queue-side signal only; needs an m2v_event_signal addition.
+    // MTLSharedEvent.signaledValue setter = host-side vkSignalSemaphore,
+    // exposed as m2v_event_signal (metal2vk PR joshuaswarren/metal2vk#128;
+    // needs a libm2v built with that change).
     if (!c->gate_event) { fail("fm_d2_signal: no event"); return 0; }
-    fail("fm_d2_signal: host-side event signal unsupported on this backend (needs m2v_event_signal)");
-    return 0;
+    c->gate_signaled = host_seconds();
+    return m2vf(m2v_event_signal(c->gate_event, value), "host signal event");
 }
 int fm_d2_commit(void *opaque);
 

@@ -2,7 +2,12 @@
 //! unchanged: this file only compiles the megakernel library and passes its own
 //! parameter block. metal.Context methods (alloc, wrap, finish, stats) apply.
 const std = @import("std");
+const builtin = @import("builtin");
 const metal = @import("weights").metal;
+
+fn libPath(env_name: [:0]const u8, fallback: [:0]const u8) [:0]const u8 {
+    return std.posix.getenv(env_name) orelse fallback;
+}
 
 extern fn fm_open([*:0]const u8) ?*anyopaque;
 extern fn fm_error() [*:0]const u8;
@@ -175,11 +180,17 @@ pub const source = @embedFile("kernels.metal") ++ "\n" ++ @embedFile("inkling_pl
     "\n" ++ @embedFile("mlx2.metal") ++ "\n" ++ @embedFile("decode2.metal") ++ "\n" ++ @embedFile("exact2.metal") ++ "\n" ++ @embedFile("qwen4.metal") ++ "\n" ++ @embedFile("dflash2.metal") ++ "\n" ++ @embedFile("inkling_vision.metal");
 
 pub fn openSource(src: [:0]const u8) !metal.Context {
-    const handle = fm_open(src) orelse {
+    // Linux: fm_open takes a translated .m2vlib path (see tools/nano-m2v.sh);
+    // the source string only selects which blob.
+    const handle = if (builtin.os.tag == .linux)
+        fm_open(libPath(if (src.ptr == lfm_source.ptr) "NANO_LFM_M2VLIB" else "NANO_MEGA_M2VLIB", if (src.ptr == lfm_source.ptr) "./nano-lfm.m2vlib" else "./nano-mega.m2vlib"))
+    else
+        fm_open(src);
+    if (handle == null) {
         std.debug.print("Metal: {s}\n", .{std.mem.span(fm_error())});
         return error.MetalFailure;
-    };
-    return .{ .handle = handle };
+    }
+    return .{ .handle = handle.? };
 }
 
 pub fn openForModel(model_type: []const u8) !metal.Context {

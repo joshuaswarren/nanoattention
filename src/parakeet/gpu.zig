@@ -3,7 +3,12 @@
 //! its own parameter block. `metal.Context` methods (alloc, wrap, finish,
 //! stats) apply to the context it opens.
 const std = @import("std");
+const builtin = @import("builtin");
 const metal = @import("weights").metal;
+
+fn libPath(env_name: [:0]const u8, fallback: [:0]const u8) [:0]const u8 {
+    return std.posix.getenv(env_name) orelse fallback;
+}
 
 extern fn fm_open([*:0]const u8) ?*anyopaque;
 extern fn fm_error() [*:0]const u8;
@@ -59,7 +64,12 @@ fn failure() error{MetalFailure} {
 
 /// A context whose library is the Parakeet kernels.
 pub fn open() !metal.Context {
-    return .{ .handle = fm_open(source) orelse return failure() };
+    // Linux: fm_open takes the translated .m2vlib path, not MSL text.
+    const handle = if (builtin.os.tag == .linux)
+        fm_open(libPath("NANO_PARAKEET_M2VLIB", "./nano-parakeet.m2vlib"))
+    else
+        fm_open(source);
+    return .{ .handle = handle orelse return failure() };
 }
 
 /// One launch of `threads` threads in groups of `group`; `buffers` are

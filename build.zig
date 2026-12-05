@@ -18,6 +18,34 @@ fn addMetalSdk(b: *std.Build, module: *std.Build.Module, sdk: ?[]const u8) void 
     module.linkFramework("ImageIO", .{});
 }
 
+/// Linux bridge: metal_linux.c on metal2vk (m2v_*) + image_linux.c on stb.
+/// `m2v` is the metal2vk checkout's host/m2v-host dir (include/, target/).
+fn addVulkanBridge(b: *std.Build, module: *std.Build.Module, m2v: []const u8) void {
+    const flags: []const []const u8 = &.{ "-std=c11", "-Wall", "-Wextra" };
+    module.addCSourceFile(.{ .file = b.path("src/metal_linux.c"), .flags = flags });
+    module.addCSourceFile(.{ .file = b.path("src/image_linux.c"), .flags = flags });
+    module.addIncludePath(.{ .cwd_relative = b.pathJoin(&.{ m2v, "include" }) });
+    module.addIncludePath(b.path("src")); // vendored stb_image.h
+    module.addLibraryPath(.{ .cwd_relative = b.pathJoin(&.{ m2v, "target/release" }) });
+    module.addLibraryPath(.{ .cwd_relative = b.pathJoin(&.{ m2v, "target/debug" }) });
+    module.linkSystemLibrary("metal2vk", .{});
+    module.linkSystemLibrary("vulkan", .{});
+}
+
+/// Host-side GEMM: Accelerate's cblas on Apple, OpenBLAS on Linux.
+fn addBlas(module: *std.Build.Module, target: std.Build.ResolvedTarget) void {
+    if (target.result.os.tag == .linux) {
+        module.linkSystemLibrary("openblas", .{});
+    } else {
+        module.linkFramework("Accelerate", .{});
+    }
+}
+
+/// The GPU bridge per platform: Metal+ImageIO on Apple, metal2vk+stb on Linux.
+fn addBridge(b: *std.Build, module: *std.Build.Module, sdk: ?[]const u8, m2v: []const u8, linux: bool) void {
+    if (linux) addVulkanBridge(b, module, m2v) else addMetalSdk(b, module, sdk);
+}
+
 fn addSmokeExe(
     b: *std.Build,
     name: []const u8,
@@ -25,6 +53,7 @@ fn addSmokeExe(
     optimize: std.builtin.OptimizeMode,
     sdk: ?[]const u8,
     nano_lib: *std.Build.Step.Compile,
+    m2v: []const u8,
 ) *std.Build.Step.Compile {
     const smoke_mod = b.createModule(.{
         .target = target,
@@ -38,23 +67,39 @@ fn addSmokeExe(
     smoke_mod.addCSourceFile(.{ .file = b.path("tools/ios_c_api_smoke.c"), .flags = flags });
     smoke_mod.addIncludePath(b.path("include"));
     smoke_mod.linkLibrary(nano_lib);
-    if (sdk) |dir| {
-        smoke_mod.addSystemFrameworkPath(.{ .cwd_relative = b.pathJoin(&.{ dir, "System/Library/Frameworks" }) });
-        smoke_mod.addLibraryPath(.{ .cwd_relative = b.pathJoin(&.{ dir, "usr/lib" }) });
-        smoke_mod.addSystemIncludePath(.{ .cwd_relative = b.pathJoin(&.{ dir, "usr/include" }) });
+    if (target.result.os.tag == .linux) {
+        smoke_mod.addIncludePath(.{ .cwd_relative = b.pathJoin(&.{ m2v, "include" }) });
+        smoke_mod.addLibraryPath(.{ .cwd_relative = b.pathJoin(&.{ m2v, "target/release" }) });
+        smoke_mod.addLibraryPath(.{ .cwd_relative = b.pathJoin(&.{ m2v, "target/debug" }) });
+        smoke_mod.linkSystemLibrary("metal2vk", .{});
+        smoke_mod.linkSystemLibrary("vulkan", .{});
+        addBlas(smoke_mod, target);
+    } else {
+        if (sdk) |dir| {
+            smoke_mod.addSystemFrameworkPath(.{ .cwd_relative = b.pathJoin(&.{ dir, "System/Library/Frameworks" }) });
+            smoke_mod.addLibraryPath(.{ .cwd_relative = b.pathJoin(&.{ dir, "usr/lib" }) });
+            smoke_mod.addSystemIncludePath(.{ .cwd_relative = b.pathJoin(&.{ dir, "usr/include" }) });
+        }
+        smoke_mod.linkFramework("Foundation", .{});
+        smoke_mod.linkFramework("Metal", .{});
+        smoke_mod.linkFramework("CoreGraphics", .{});
+        smoke_mod.linkFramework("ImageIO", .{});
     }
-    smoke_mod.linkFramework("Foundation", .{});
-    smoke_mod.linkFramework("Metal", .{});
-    smoke_mod.linkFramework("CoreGraphics", .{});
-    smoke_mod.linkFramework("ImageIO", .{});
     return b.addExecutable(.{ .name = name, .root_module = smoke_mod });
 }
 
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
-    if ((target.result.os.tag != .macos and target.result.os.tag != .ios) or target.result.cpu.arch != .aarch64)
-        @panic("nanoattention Metal currently requires Apple Silicon macOS or iOS");
+    const is_apple = target.result.os.tag == .macos or target.result.os.tag == .ios;
+    const is_linux_gpu = target.result.os.tag == .linux and target.result.cpu.arch == .aarch64;
+    if ((!is_apple and !is_linux_gpu) or target.result.cpu.arch != .aarch64)
+        @panic("nanoattention requires Apple Silicon macOS/iOS, or aarch64 Linux with the metal2vk bridge (-Dm2v=)");
+    // metal2vk checkout (host/m2v-host: include/ + target/{debug,release});
+    // needed on Linux for src/metal_linux.c.
+    const m2v = b.option([]const u8, "m2v", "metal2vk m2v-host dir (Linux)") orelse
+        (std.process.getEnvVarOwned(b.allocator, "M2V_HOST") catch
+            (std.process.getEnvVarOwned(b.allocator, "HOME") catch "/tmp") ++ "/src/metal2vk/host/m2v-host");
     const sdk: ?[]const u8 = if (b.option([]const u8, "sdk", "Apple SDK path for non-native target builds")) |s|
         s
     else if (!target.query.isNative())
@@ -76,7 +121,7 @@ pub fn build(b: *std.Build) void {
     // The Metal bridge (src/metal.m) is compiled into this one module, which
     // every engine below imports: a program that links two of them (an app
     // with both the `parakeet` and the `nano` module) gets it once.
-    addMetalSdk(b, shared, sdk);
+    addBridge(b, shared, sdk, m2v, is_linux_gpu);
     const nano_lib_module = b.createModule(.{
         .root_source_file = b.path("src/mega/c_api.zig"),
         .target = target,
@@ -102,7 +147,7 @@ pub fn build(b: *std.Build) void {
             const nano_sim = b.addExecutable(.{ .name = "nano", .root_module = nano_module });
             nano_sim.step.dependOn(&proofs.step);
             b.installArtifact(nano_sim);
-            const smoke_sim = addSmokeExe(b, "nano-ios-smoke", target, optimize, sdk, nano_lib);
+            const smoke_sim = addSmokeExe(b, "nano-ios-smoke", target, optimize, sdk, nano_lib, m2v);
             smoke_sim.step.dependOn(&proofs.step);
             b.installArtifact(smoke_sim);
         }
@@ -117,7 +162,7 @@ pub fn build(b: *std.Build) void {
         .imports = &.{.{ .name = "weights", .module = shared }},
     });
     nano_module.addImport("parakeet_cli", parakeet_cli);
-    nano_module.linkFramework("Accelerate", .{});
+    addBlas(nano_module, target);
 
     const module = b.createModule(.{
         .root_source_file = b.path("src/main.zig"),
@@ -125,7 +170,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .link_libc = true,
     });
-    addMetalSdk(b, module, sdk);
+    addBridge(b, module, sdk, m2v, is_linux_gpu);
     const exe = b.addExecutable(.{ .name = "flint", .root_module = module });
     exe.step.dependOn(&proofs.step);
     b.installArtifact(exe);
@@ -135,7 +180,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .link_libc = true,
     });
-    addMetalSdk(b, bench_module, sdk);
+    addBridge(b, bench_module, sdk, m2v, is_linux_gpu);
     const bench = b.addExecutable(.{ .name = "flint-bench", .root_module = bench_module });
     bench.step.dependOn(&proofs.step);
     b.installArtifact(bench);
@@ -145,7 +190,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .link_libc = true,
     });
-    addMetalSdk(b, speculative_module, sdk);
+    addBridge(b, speculative_module, sdk, m2v, is_linux_gpu);
     const speculative_bench = b.addExecutable(.{ .name = "flint-speculative-bench", .root_module = speculative_module });
     speculative_bench.step.dependOn(&proofs.step);
     b.installArtifact(speculative_bench);
@@ -154,7 +199,7 @@ pub fn build(b: *std.Build) void {
     const install_nano = b.addInstallArtifact(nano, .{});
     b.getInstallStep().dependOn(&install_nano.step);
     b.step("nano", "Build only zig-out/bin/nano").dependOn(&install_nano.step);
-    const smoke_mac = addSmokeExe(b, "nano-c-smoke", target, optimize, sdk, nano_lib);
+    const smoke_mac = addSmokeExe(b, "nano-c-smoke", target, optimize, sdk, nano_lib, m2v);
     smoke_mac.step.dependOn(&proofs.step);
     b.step("c-smoke", "Build native macOS C API smoke test").dependOn(&b.addInstallArtifact(smoke_mac, .{}).step);
     const test_filters = b.option([]const []const u8, "test-filter", "Run only the megakernel tests whose names contain this") orelse &.{};
@@ -172,7 +217,7 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
         .imports = &.{.{ .name = "weights", .module = shared }},
     });
-    parakeet_module.linkFramework("Accelerate", .{});
+    addBlas(parakeet_module, target);
     // The same engine as a module for other packages: `b.dependency("nanoattention", ...)
     // .module("parakeet")` is src/parakeet/asr.zig with the bridge compiled in.
     const parakeet_lib = b.addModule("parakeet", .{
@@ -182,7 +227,7 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
         .imports = &.{.{ .name = "weights", .module = shared }},
     });
-    parakeet_lib.linkFramework("Accelerate", .{});
+    addBlas(parakeet_lib, target);
     // And the language engine: `.module("nano")` is src/mega/api.zig, a
     // checkpoint folder in and a reply out. It needs none of the proofs'
     // tools to build: what they check is already in the tree.
@@ -205,7 +250,7 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
         .imports = &.{.{ .name = "weights", .module = shared }},
     });
-    voice.linkFramework("Accelerate", .{});
+    addBlas(voice, target);
     const voice_cli = b.addExecutable(.{ .name = "voice", .root_module = b.createModule(.{
         .root_source_file = b.path("src/voice/main.zig"),
         .target = target,
