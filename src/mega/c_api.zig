@@ -17,7 +17,7 @@ const metal = @import("weights").metal;
 pub const std_options_debug_threaded_io: ?*std.Io.Threaded = if (builtin.os.tag == .ios) null else std.Io.Threaded.global_single_threaded;
 pub const std_options_debug_io: std.Io = if (builtin.os.tag == .ios) io.ios_debug_io else std.Io.Threaded.global_single_threaded.io();
 
-const version_str: [*:0]const u8 = "0.3.6.1";
+const version_str: [*:0]const u8 = "0.3.7";
 const lfm_ios_preset = @embedFile("presets/lfm-ios.json");
 const exact_preset = @embedFile("presets/exact.json");
 const mlx_preset = @embedFile("presets/mlx-prefill.json");

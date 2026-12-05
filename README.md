@@ -4,8 +4,8 @@ nanoattention runs language, vision, and speech models locally on Apple Silicon 
 
 | Command | What you can run |
 | --- | --- |
-| `./nano run`, `./nano chat` | Chat with Liquid AI LFM3 or Thinking Machines Inkling 2 Mini. Inkling also accepts image prompts. LFM2.5 and supported Qwen checkpoints have token-level inference. |
-| `./nano flint` | Generate tokens with Recursive Flint or reuse its KV cache in a persistent session. |
+| `./nano run`, `./nano chat` | Chat with Qwen4-35B-A3B (`--draft` with DFlash2), Liquid AI LFM3, or Thinking Machines Inkling 2 Mini. Inkling also accepts image prompts. LFM2.5 and supported Qwen checkpoints have token-level inference. |
+| `./nano flint` | Generate tokens with Recursive Flint (1.0 and 1.1) or reuse its KV cache in a persistent session. |
 | `./nano transcribe` | Transcribe an English WAV file into punctuated text with NVIDIA Parakeet Unified English 0.6B. |
 
 ## Transcribe a WAV file
@@ -27,10 +27,16 @@ Download the [LFM3 4-bit checkpoint](https://huggingface.co/LiquidAI/LFM3-1.7B-M
 ./nano run /path/to/LFM3-1.7B-MLX-4bit "Why is the sky blue?"
 ```
 
-Use `./nano chat` with the same directory for an interactive session. For image prompts, use the [Inkling 2 Mini checkpoint](https://huggingface.co/thinkingmachines/Inkling-2-Mini) and pass `--image photo.jpg` to `./nano run`. For Recursive Flint, provide a JSON array of input token IDs and the [tested INT4 checkpoint](https://codegraff.com/flint).
+Use `./nano chat` with the same directory for an interactive session. For Qwen4-35B-A3B with DFlash2 speculative decoding:
 
 ```sh
-./nano flint generate /path/to/flint-int4 --tokens-file prompt.json --max-tokens 32
+./nano run /path/to/Qwen4-35B-A3B-MLX-4bit --draft /path/to/Qwen4-35B-A3B-Dflash2 "Write an LRU cache in Python"
+```
+
+For image prompts, use the [Inkling 2 Mini checkpoint](https://huggingface.co/thinkingmachines/Inkling-2-Mini) and pass `--image photo.jpg` to `./nano run`. For Recursive Flint, provide a JSON array of input token IDs with either [Flint 1.1](https://huggingface.co/RecursiveSI/flint-v1.1-int4) (`group_size=32` INT4) or the [tested Flint 1.0 INT4 checkpoint](https://codegraff.com/flint) (`group_size=64` INT4).
+
+```sh
+./nano flint generate /path/to/flint-v1.1-int4 --tokens-file prompt.json --max-tokens 32
 ```
 
 For a text prompt, the repository includes `tools/chat.py --nano /path/to/nano CHECKPOINT "prompt"`. This adapter uses the checkpoint's chat template and requires Python's `transformers` and `tokenizers` packages.

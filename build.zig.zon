@@ -1,7 +1,6 @@
 .{
     .name = .nanoattention,
-    // Zig's package manifest requires SemVer. The public release is 0.3.6.1.
-    .version = "0.3.6+1",
+    .version = "0.3.7",
     .fingerprint = 0x84f207eba01c7f1f,
     .minimum_zig_version = "0.17.0",
     .dependencies = .{},
