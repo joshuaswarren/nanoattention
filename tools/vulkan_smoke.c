@@ -22,6 +22,7 @@ extern void fm_close(void *ctx);
 extern const char *fm_error(void);
 extern const char *fm_device_name(void *ctx);
 extern void *fm_alloc(void *ctx, size_t len);
+extern void *fm_wrap(void *ctx, void *bytes, size_t len);
 extern void *fm_contents(void *buf);
 extern void fm_release(void *buf);
 extern int fm_dispatch(void *ctx, const char *name, void *const *buffers, size_t count,
@@ -60,12 +61,13 @@ int main(int argc, char **argv) {
     if (!ctx) { fprintf(stderr, "fm_open_lib: %s\n", fm_error()); return 1; }
     printf("device: %s\n", fm_device_name(ctx));
 
-    void *a = fm_alloc(ctx, N * sizeof(float));
+    static float input[N];
+    for (int i = 0; i < N; ++i) input[i] = (float)(i + 1);
+    void *a = fm_wrap(ctx, input, N * sizeof(float));
     void *b = fm_alloc(ctx, N * sizeof(float));
-    if (!a || !b) { fprintf(stderr, "fm_alloc: %s\n", fm_error()); return 1; }
-    float *pa = fm_contents(a);
+    if (!a || !b) { fprintf(stderr, "fm_wrap/fm_alloc: %s\n", fm_error()); return 1; }
     float *pb = fm_contents(b);
-    for (int i = 0; i < N; ++i) { pa[i] = (float)(i + 1); pb[i] = -1.0f; }
+    for (int i = 0; i < N; ++i) pb[i] = -1.0f;
 
     float k = K;
     void *bufs[] = { a, b };

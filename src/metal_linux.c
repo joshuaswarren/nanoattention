@@ -9,13 +9,14 @@
 // preserved, so all fm_dispatch call sites are unchanged.
 //
 // Known gaps by design (audit §Gap list):
-//  - fm_wrap: no host-pointer import in m2v; falls back to alloc+memcpy.
+//  - fm_wrap: zero-copy via m2v_buffer_import_dmabuf (memfd -> /dev/udmabuf)
+//    when the driver can import dma-bufs; otherwise alloc+memcpy.
 //  - fm_replay_*: Metal ICB has no Vulkan equivalent on this driver; returns
 //    failure. Flint-only path — the mega engine never calls it.
 //  - fm_profile_begin: no per-dispatch counter sampling on this driver.
-//  - fm_d2_signal: needs a host-side vkSignalSemaphore exposure in m2v
-//    (m2v_event_signal); returns failure until that lands.
-#define _POSIX_C_SOURCE 200809L
+//  - fm_replay_*/fm_profile_* above need a libm2v built with
+//    m2v_event_signal (metal2vk 58484b4+) for fm_d2_signal to link.
+#define _GNU_SOURCE
 #include <metal2vk.h>
 
 #include <errno.h>
@@ -24,10 +25,16 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
+#if defined(__linux__)
+#include <linux/dma-buf.h>
+#include <linux/memfd.h>
+#include <linux/udmabuf.h>
+#endif
 
 static _Thread_local char fm_error_text[2048];
 static void fail(const char *fmt, ...) {
@@ -249,11 +256,62 @@ void *fm_alloc(void *context, size_t length) {
     return b;
 }
 void *fm_wrap(void *context, void *bytes, size_t length) {
-    // GAP: Metal wraps the mmap'd checkpoint with zero copies. m2v has no
-    // host-pointer import yet, so fall back to alloc + memcpy (one load-time
-    // copy on unified memory, then the caller may unmap).
     FMContext *c = context;
     m2v_buffer *b = NULL;
+#if defined(__linux__)
+    // Zero-copy when the driver imports dma-bufs: page-aligned memfd, seal
+    // shrink (required before UDMABUF_CREATE_LIST), export via /dev/udmabuf,
+    // import. contents() aliases the memfd pages, so the single load-time
+    // copy lands straight in GPU-visible memory; both fds close after import.
+    if (m2v_device_can_import_dmabuf(c->device)) {
+        size_t page = (size_t)sysconf(_SC_PAGESIZE); // 16K on arm64 Asahi
+        size_t alen = (length + page - 1) & ~(page - 1);
+        int mfd = memfd_create("fm-wrap", MFD_CLOEXEC | MFD_ALLOW_SEALING);
+        int dfd = -1;
+        if (mfd >= 0 && ftruncate(mfd, (off_t)alen) == 0 &&
+            fcntl(mfd, F_ADD_SEALS, F_SEAL_SHRINK) == 0) {
+            int ufd = open("/dev/udmabuf", O_RDWR | O_CLOEXEC);
+            if (ufd >= 0) {
+                // Single-memfd create is what Mesa uses on this kernel;
+                // CREATE_LIST (same layout, count 1) is the fallback.
+                struct udmabuf_create one = {
+                    .memfd = (uint32_t)mfd,
+                    .flags = UDMABUF_FLAGS_CLOEXEC,
+                    .size = alen,
+                };
+                dfd = ioctl(ufd, UDMABUF_CREATE, &one);
+                if (dfd < 0) {
+                    struct {
+                        struct udmabuf_create_list h;
+                        struct udmabuf_create_item item;
+                    } req = {0};
+                    req.h.flags = UDMABUF_FLAGS_CLOEXEC;
+                    req.h.count = 1;
+                    req.item.memfd = (uint32_t)mfd;
+                    req.item.size = alen;
+                    dfd = ioctl(ufd, UDMABUF_CREATE_LIST, &req);
+                }
+                close(ufd);
+            }
+        }
+        if (dfd >= 0 &&
+            m2v_buffer_import_dmabuf(c->device, dfd, alen, &b) == m2v_status_OK && b) {
+            struct dma_buf_sync s = { .flags = DMA_BUF_SYNC_START | DMA_BUF_SYNC_RW };
+            (void)ioctl(dfd, DMA_BUF_IOCTL_SYNC, &s);
+            memcpy(m2v_buffer_contents(b), bytes, length);
+            s.flags = DMA_BUF_SYNC_END | DMA_BUF_SYNC_RW;
+            (void)ioctl(dfd, DMA_BUF_IOCTL_SYNC, &s);
+            close(dfd);
+            close(mfd);
+            return b;
+        }
+        if (dfd >= 0) close(dfd);
+        if (mfd >= 0) close(mfd);
+        b = NULL;
+    }
+#endif
+    // Copy fallback: unified memory pays one load-time copy, then the caller
+    // may unmap the checkpoint.
     if (!m2vf(m2v_device_create_buffer(c->device, (length + 15u) & ~(size_t)15u, &b),
               "buffer wrap (copy fallback)")) return NULL;
     memcpy(m2v_buffer_contents(b), bytes, length);
