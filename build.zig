@@ -24,6 +24,7 @@ fn addVulkanBridge(b: *std.Build, module: *std.Build.Module, m2v: []const u8) vo
     const flags: []const []const u8 = &.{ "-std=c11", "-Wall", "-Wextra" };
     module.addCSourceFile(.{ .file = b.path("src/metal_linux.c"), .flags = flags });
     module.addCSourceFile(.{ .file = b.path("src/image_linux.c"), .flags = flags });
+    module.addCSourceFile(.{ .file = b.path("src/vv_linux.c"), .flags = flags });
     module.addIncludePath(.{ .cwd_relative = b.pathJoin(&.{ m2v, "include" }) });
     module.addIncludePath(b.path("src")); // vendored stb_image.h
     // Cargo workspace layout: target/ sits at the workspace root, one up from m2v-host.
