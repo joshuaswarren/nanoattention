@@ -5,8 +5,8 @@ const std = @import("std");
 const builtin = @import("builtin");
 const metal = @import("weights").metal;
 
-fn libPath(env_name: [:0]const u8, fallback: [:0]const u8) [:0]const u8 {
-    return std.posix.getenv(env_name) orelse fallback;
+fn libPath(env_name: [:0]const u8, fallback: [:0]const u8) [*:0]const u8 {
+    return std.c.getenv(env_name.ptr) orelse fallback.ptr;
 }
 
 extern fn fm_open([*:0]const u8) ?*anyopaque;

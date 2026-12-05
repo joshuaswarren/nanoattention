@@ -3,8 +3,8 @@ const builtin = @import("builtin");
 
 /// On Linux fm_open takes the path of a translated .m2vlib; env override else
 /// a file next to the working directory.
-fn libPath(env_name: [:0]const u8, fallback: [:0]const u8) [:0]const u8 {
-    return std.posix.getenv(env_name) orelse fallback;
+fn libPath(env_name: [:0]const u8, fallback: [:0]const u8) [*:0]const u8 {
+    return std.c.getenv(env_name.ptr) orelse fallback.ptr;
 }
 
 extern fn fm_open([*:0]const u8) ?*anyopaque;
