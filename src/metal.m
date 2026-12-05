@@ -428,12 +428,15 @@ int fm_finish(void *opaque) {
     }
     return ok;
 }
+static void fm_d2_cleanup_owner(void *opaque);
+
 void fm_close(void *opaque) {
     FMContext *c = opaque;
     if (!c) return;
     fm_finish(c);
     replay_destroy(c->replay);
     if (c->profile) { profile_report(c); profile_destroy(c->profile); }
+    fm_d2_cleanup_owner(opaque);
     for (size_t i = 0; i < FM_PIPELINE_CACHE_SIZE; ++i) free(c->pipeline_cache[i].name);
     [c->pipelines release]; [c->library release];
     [c->queue release]; [c->device release];
@@ -441,7 +444,8 @@ void fm_close(void *opaque) {
 }
 void *fm_alloc(void *opaque, size_t length) {
     FMContext *c = opaque;
-    id<MTLBuffer> b = [c->device newBufferWithLength:MAX(length, 4) options:MTLResourceStorageModeShared];
+    size_t alloc_len = ((MAX(length, (size_t)4) + 15u) & ~(size_t)15u) + 16u;
+    id<MTLBuffer> b = [c->device newBufferWithLength:alloc_len options:MTLResourceStorageModeShared];
     if (!b) fail(@"Metal buffer allocation failed (size or memory limit)");
     return b;
 }
@@ -455,8 +459,9 @@ void *fm_wrap(void *opaque, void *bytes, size_t length) {
 void *fm_contents(void *buffer) { return [(id<MTLBuffer>)buffer contents]; }
 void fm_release(void *buffer) { [(id<MTLBuffer>)buffer release]; }
 
-static int dispatch_impl(void *opaque, const char *name, void *const *buffers, size_t count,
-                const void *params, size_t param_size, size_t threads, size_t group) {
+static int dispatch_common_impl(void *opaque, const char *name, void *const *buffers, size_t count,
+                                const void *params, size_t param_size, size_t threads, size_t group,
+                                void *indirect_buf, size_t indirect_off) {
     FMContext *c = opaque;
     if (!c->batch_pool) c->batch_pool = [[NSAutoreleasePool alloc] init];
     uint32_t hash = 2166136261u;
@@ -500,8 +505,10 @@ static int dispatch_impl(void *opaque, const char *name, void *const *buffers, s
         }
     }
     if (group > pipeline.maxTotalThreadsPerThreadgroup) { fail(@"Invalid threadgroup size"); return 0; }
-    if (c->replay && c->replay->active)
+    if (c->replay && c->replay->active) {
+        if (indirect_buf) { fail(@"Indirect dispatch unsupported in replay"); return 0; }
         return replay_record(c, pipeline, buffers, count, params, param_size, threads, group);
+    }
     id<MTLCounterSampleBuffer> samples = nil;
     NSUInteger sample_index = 0;
     if (c->profile && c->profile->method != FMProfileCommand) {
@@ -531,7 +538,13 @@ static int dispatch_impl(void *opaque, const char *name, void *const *buffers, s
     [encoder setBytes:params length:param_size atIndex:8];
     if (samples && c->profile->method == FMProfileDispatch)
         [encoder sampleCountersInBuffer:samples atSampleIndex:sample_index withBarrier:YES];
-    [encoder dispatchThreads:MTLSizeMake(threads, 1, 1) threadsPerThreadgroup:MTLSizeMake(group, 1, 1)];
+    if (indirect_buf) {
+        [encoder dispatchThreadgroupsWithIndirectBuffer:(id<MTLBuffer>)indirect_buf
+                                  indirectBufferOffset:indirect_off
+                                 threadsPerThreadgroup:MTLSizeMake(group, 1, 1)];
+    } else {
+        [encoder dispatchThreads:MTLSizeMake(threads, 1, 1) threadsPerThreadgroup:MTLSizeMake(group, 1, 1)];
+    }
     if (samples && c->profile->method == FMProfileDispatch)
         [encoder sampleCountersInBuffer:samples atSampleIndex:sample_index + 1 withBarrier:YES];
     c->has_dispatch = 1;
@@ -552,6 +565,11 @@ static int dispatch_impl(void *opaque, const char *name, void *const *buffers, s
     return 1;
 }
 
+static int dispatch_impl(void *opaque, const char *name, void *const *buffers, size_t count,
+                         const void *params, size_t param_size, size_t threads, size_t group) {
+    return dispatch_common_impl(opaque, name, buffers, count, params, param_size, threads, group, NULL, 0);
+}
+
 int fm_dispatch(void *opaque, const char *name, void *const *buffers, size_t count,
                 const void *params, size_t param_size, size_t threads, size_t group) {
     int ok = dispatch_impl(opaque, name, buffers, count, params, param_size, threads, group);
@@ -562,6 +580,12 @@ int fm_dispatch(void *opaque, const char *name, void *const *buffers, size_t cou
         c->has_dispatch = 0;
     }
     return ok;
+}
+
+int fm_dispatch_indirect(void *opaque, const char *name, void *const *buffers, size_t count,
+                         const void *params, size_t param_size,
+                         void *indirect_buf, size_t indirect_off, size_t group) {
+    return dispatch_common_impl(opaque, name, buffers, count, params, param_size, 0, group, indirect_buf, indirect_off);
 }
 
 void *fm_map(const char *path, size_t *length, size_t *mapped_length) {
@@ -595,6 +619,7 @@ static struct {
     size_t count;
 } fm_d2_pending;
 static struct { void *owner; id<MTLSharedEvent> event; double signaled; } fm_d2_event;
+static struct { void *owner; id<MTLSharedEvent> event; uint64_t seq; } fm_d2_done_event;
 
 static double fm_d2_host_seconds(void) {
     static mach_timebase_info_data_t tb;
@@ -602,9 +627,6 @@ static double fm_d2_host_seconds(void) {
     return (double)mach_absolute_time() * tb.numer / tb.denom * 1e-9;
 }
 
-// FM_D2_BARRIER: a buffer barrier before this dispatch (fm_dispatch always puts
-// one between two dispatches). FM_D2_CONCURRENT: a new encoder is concurrent, so
-// only explicit barriers order its dispatches.
 int fm_d2_dispatch(void *opaque, const char *name, void *const *buffers, size_t count,
                    const void *params, size_t param_size, size_t threads, size_t group, int flags) {
     FMContext *c = opaque;
@@ -618,6 +640,24 @@ int fm_d2_dispatch(void *opaque, const char *name, void *const *buffers, size_t 
     }
     if (!(flags & FM_D2_BARRIER)) c->has_dispatch = 0;
     return dispatch_impl(opaque, name, buffers, count, params, param_size, threads, group);
+}
+
+int fm_d2_dispatch_indirect(void *opaque, const char *name, void *const *buffers, size_t count,
+                            const void *params, size_t param_size,
+                            void *indirect_buf, size_t indirect_off, size_t group, int flags) {
+    FMContext *c = opaque;
+    if (c->profile || c->replay) {
+        return fm_dispatch_indirect(opaque, name, buffers, count, params, param_size, indirect_buf, indirect_off, group);
+    }
+    if (!c->encoder && (flags & FM_D2_CONCURRENT)) {
+        if (!c->batch_pool) c->batch_pool = [[NSAutoreleasePool alloc] init];
+        if (!c->command) c->command = [[c->queue commandBuffer] retain];
+        c->encoder = [[c->command computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent] retain];
+        if (!c->encoder) { fail(@"Cannot create compute encoder"); return 0; }
+        reset_encoder_bindings(c);
+    }
+    if (!(flags & FM_D2_BARRIER)) c->has_dispatch = 0;
+    return dispatch_common_impl(opaque, name, buffers, count, params, param_size, 0, group, indirect_buf, indirect_off);
 }
 
 // Commit the open command buffer without waiting; it joins the pending list.
@@ -716,6 +756,62 @@ int fm_d2_finish(void *opaque, int spin, double *times) {
     [c->batch_pool drain]; c->batch_pool = nil;
     return ok;
 }
+static int fm_d2_retire_range(FMContext *c, size_t count, double t_spin_done, size_t split_count,
+                                double *first_gpu_s, double *second_gpu_s) {
+    if (first_gpu_s) *first_gpu_s = 0.0;
+    if (second_gpu_s) *second_gpu_s = 0.0;
+    if (count == 0 || count > fm_d2_pending.count || fm_d2_pending.owner != (void *)c) return 1;
+    static int bubble_trace = -1;
+    if (bubble_trace < 0) {
+        const char *env = getenv("NANO_D2_BUBBLE_TRACE");
+        bubble_trace = (env != NULL && env[0] == '1') ? 1 : 0;
+    }
+    static double prev_gpu_end = 0.0;
+    id<MTLCommandBuffer> last = fm_d2_pending.commands[count - 1];
+    double t_wait_done = 0.0;
+    [last waitUntilCompleted];
+    if (bubble_trace == 1) t_wait_done = fm_d2_host_seconds();
+    int ok = 1;
+    double prev_cb_end = 0.0, last_end = 0.0, cb0_start = 0.0;
+    for (size_t i = 0; i < count; ++i) {
+        id<MTLCommandBuffer> b = fm_d2_pending.commands[i];
+        [b waitUntilCompleted];
+        double begin = b.GPUStartTime, end = b.GPUEndTime;
+        double dur = (b.status == MTLCommandBufferStatusCompleted && end >= begin) ? (end - begin) : 0.0;
+        if (bubble_trace == 1) {
+            double commit_to_start = (begin - fm_d2_pending.committed[i]) * 1e6;
+            if (i == 0) {
+                cb0_start = begin;
+                double prev_gap = (prev_gpu_end > 0.0) ? (begin - prev_gpu_end) * 1e6 : 0.0;
+                fprintf(stderr, "BUBBLE_TRACE n_cb=%zu split=%zu prev_to_cb0=%.1fus | cb0 dur=%.1fus c2s=%.1fus",
+                        count, split_count, prev_gap, dur * 1e6, commit_to_start);
+            } else {
+                double gap_prev = (begin - prev_cb_end) * 1e6;
+                double commit_minus_prev = (fm_d2_pending.committed[i] - prev_cb_end) * 1e6;
+                fprintf(stderr, " | cb%zu dur=%.1fus c2s=%.1fus gap_%zu_%zu=%.1fus cmp=%.1fus",
+                        i, dur * 1e6, commit_to_start, i - 1, i, gap_prev, commit_minus_prev);
+            }
+            prev_cb_end = end;
+            last_end = end;
+        }
+        if (i < split_count) {
+            if (first_gpu_s) *first_gpu_s += dur;
+        } else {
+            if (second_gpu_s) *second_gpu_s += dur;
+        }
+        ok = fm_d2_retire(c, b, ok);
+    }
+    if (bubble_trace == 1) {
+        double spin_gap = (t_spin_done - last_end) * 1e6;
+        double wait_gap = (t_wait_done - last_end) * 1e6;
+        double span_us = (last_end - cb0_start) * 1e6;
+        fprintf(stderr, " | cb_last_to_spin=%.1fus cb_last_to_wait=%.1fus span=%.1fus\n",
+                spin_gap, wait_gap, span_us);
+        prev_gpu_end = last_end;
+    }
+    fm_d2_pop(count);
+    return ok;
+}
 int fm_d2_finish_split(void *opaque, int spin, size_t split_count, double *first_gpu_s, double *second_gpu_s) {
     FMContext *c = opaque;
     if (first_gpu_s) *first_gpu_s = 0.0;
@@ -725,22 +821,56 @@ int fm_d2_finish_split(void *opaque, int spin, size_t split_count, double *first
     if (!fm_d2_pending.count || fm_d2_pending.owner != opaque) return 1;
     id<MTLCommandBuffer> last = fm_d2_pending.commands[fm_d2_pending.count - 1];
     if (spin) { while (last.status < MTLCommandBufferStatusCompleted) {} }
-    [last waitUntilCompleted];
-    int ok = 1;
-    for (size_t i = 0; i < fm_d2_pending.count; ++i) {
-        id<MTLCommandBuffer> b = fm_d2_pending.commands[i];
-        [b waitUntilCompleted];
-        double begin = b.GPUStartTime, end = b.GPUEndTime;
-        double dur = (b.status == MTLCommandBufferStatusCompleted && end >= begin) ? (end - begin) : 0.0;
-        if (i < split_count) {
-            if (first_gpu_s) *first_gpu_s += dur;
-        } else {
-            if (second_gpu_s) *second_gpu_s += dur;
+    double t_spin_done = fm_d2_host_seconds();
+    return fm_d2_retire_range(c, fm_d2_pending.count, t_spin_done, split_count, first_gpu_s, second_gpu_s);
+}
+int fm_d2_can_spin_async(void *opaque) {
+    FMContext *c = opaque;
+    return (c && !c->profile && !c->replay) ? 1 : 0;
+}
+int fm_d2_commit_and_spin(void *opaque, const volatile uint32_t *watch, uint32_t target_val,
+                          size_t *out_count, double *out_wake_s) {
+    (void)watch; (void)target_val;
+    FMContext *c = opaque;
+    if (out_count) *out_count = 0;
+    if (out_wake_s) *out_wake_s = 0.0;
+    if (c->profile || c->replay) { fail(@"fm_d2_commit_and_spin: not with profiling or replay"); return 0; }
+    uint64_t sig = 0;
+    if (c->command) {
+        end_encoder(c);
+        if (fm_d2_done_event.owner != opaque || !fm_d2_done_event.event) {
+            [fm_d2_done_event.event release];
+            fm_d2_done_event.event = [c->device newSharedEvent];
+            fm_d2_done_event.owner = opaque;
+            fm_d2_done_event.seq = 0;
         }
-        ok = fm_d2_retire(c, b, ok);
+        if (fm_d2_done_event.event) {
+            sig = ++fm_d2_done_event.seq;
+            [c->command encodeSignalEvent:fm_d2_done_event.event value:sig];
+        }
+        if (!fm_d2_commit(opaque)) return 0;
     }
-    fm_d2_pop(fm_d2_pending.count);
-    return ok;
+    if (!fm_d2_pending.count || fm_d2_pending.owner != opaque) return 1;
+    size_t n = fm_d2_pending.count;
+    id<MTLCommandBuffer> last = fm_d2_pending.commands[n - 1];
+    if (sig != 0 && fm_d2_done_event.event) {
+        while (fm_d2_done_event.event.signaledValue < sig && last.status < MTLCommandBufferStatusCompleted) {}
+    } else {
+        while (last.status < MTLCommandBufferStatusCompleted) {}
+    }
+    double wake_s = fm_d2_host_seconds();
+    if (out_count) *out_count = n;
+    if (out_wake_s) *out_wake_s = wake_s;
+    if (last.status == MTLCommandBufferStatusError) {
+        fail(last.error.localizedDescription ?: @"Metal command failed");
+        return 0;
+    }
+    return 1;
+}
+int fm_d2_retire_prefix(void *opaque, size_t count, size_t split_count, double wake_s,
+                        double *first_gpu_s, double *second_gpu_s) {
+    FMContext *c = opaque;
+    return fm_d2_retire_range(c, count, wake_s, split_count, first_gpu_s, second_gpu_s);
 }
 // d2-probe: shared-event gating. fm_d2_gate makes the open (or a new) command
 // buffer wait, before its dispatches, until the event reaches `value`;
@@ -782,4 +912,38 @@ int fm_d2_wait_oldest(void *opaque, int spin, double *times) {
     int ok = fm_d2_retire(c, b, 1);
     fm_d2_pop(1);
     return ok;
+}
+uint64_t fm_recommended_working_set_size(void *opaque) {
+    FMContext *c = opaque;
+    return c ? (uint64_t)[c->device recommendedMaxWorkingSetSize] : 0;
+}
+int fm_blit_copy(void *opaque, void *src, size_t src_off, void *dst, size_t dst_off, size_t size) {
+    FMContext *c = opaque;
+    if (!c || !src || !dst) return 0;
+    if (size == 0) return 1;
+    end_encoder(c);
+    if (!c->batch_pool) c->batch_pool = [[NSAutoreleasePool alloc] init];
+    if (!c->command) c->command = [[c->queue commandBuffer] retain];
+    id<MTLBlitCommandEncoder> bl = [c->command blitCommandEncoder];
+    if (!bl) { fail(@"Cannot create blit encoder"); return 0; }
+    [bl copyFromBuffer:(id<MTLBuffer>)src sourceOffset:src_off
+              toBuffer:(id<MTLBuffer>)dst destinationOffset:dst_off size:size];
+    [bl endEncoding];
+    return 1;
+}
+
+static void fm_d2_cleanup_owner(void *opaque) {
+    if (fm_d2_pending.owner == opaque) fm_d2_drain(opaque, 0);
+    if (fm_d2_event.owner == opaque) {
+        [fm_d2_event.event release];
+        fm_d2_event.event = nil;
+        fm_d2_event.owner = NULL;
+        fm_d2_event.signaled = 0.0;
+    }
+    if (fm_d2_done_event.owner == opaque) {
+        [fm_d2_done_event.event release];
+        fm_d2_done_event.event = nil;
+        fm_d2_done_event.owner = NULL;
+        fm_d2_done_event.seq = 0;
+    }
 }

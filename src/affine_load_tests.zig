@@ -9,11 +9,11 @@ const Affine = struct { scale: u32, bias: u32 };
 fn uniformAffine(dtype: u32) [3]Affine {
     return .{ .{ .scale = dtype, .bias = dtype }, .{ .scale = dtype, .bias = dtype }, .{ .scale = dtype, .bias = dtype } };
 }
-const UpFallback = enum { none, columns, rows, unreserved };
+const UpFallback = enum { none, columns, rows, unreserved, group_mismatch };
 const rows = 5;
 const guards = 64;
 const sentinel: u32 = 0x7fc12345;
-const Kind = enum { int4_g64, int4_generic_g32, fp32, fp16, bf16 };
+const Kind = enum { int4_g64, int4_g32, int4_generic_g16, fp32, fp16, bf16 };
 const kernels = struct {
     const qmatvec = [_][:0]const u8{ "staged_qmatvec_t1", "staged_qmatvec_t2", "staged_qmatvec_t4", "staged_qmatvec_t8" };
     const qmatvec_affine = [_][:0]const u8{ "staged_qmatvec_affine_t1", "staged_qmatvec_affine_t2", "staged_qmatvec_affine_t4", "staged_qmatvec_affine_t8" };
@@ -38,18 +38,20 @@ fn checkAffine(matched: bool) !void {
     defer ctx.deinit();
     // Relevant model widths, short K and unequal segment counts per lane.
     // BF16 takes the fast path; FP32/FP16 affine loads retain original helpers.
-    for ([_]u32{ 512, 2048, 6144, 128, 1088 }) |cols| {
-        for ([_]u32{ 0, 1, 2 }) |affine_dtype| {
-            const fixture = try Fixture.init(ctx, cols, .int4_g64, uniformAffine(affine_dtype));
-            defer fixture.deinit();
-            try checkMatvecQkv(ctx, fixture, true);
-            try checkRoutes(ctx, fixture, .none);
+    for ([_]Kind{ .int4_g64, .int4_g32 }) |fast_kind| {
+        for ([_]u32{ 512, 2048, 6144, 128, 1088 }) |cols| {
+            for ([_]u32{ 0, 1, 2 }) |affine_dtype| {
+                const fixture = try Fixture.init(ctx, cols, fast_kind, uniformAffine(affine_dtype));
+                defer fixture.deinit();
+                try checkMatvecQkv(ctx, fixture, true);
+                try checkRoutes(ctx, fixture, .none);
+            }
         }
     }
-    // Non-g64 quantization and scalar floating weights never enter the fast
+    // Non-{32,64} quantization and scalar floating weights never enter the fast
     // path, even when both affine dtype fields happen to equal BF16.
     for ([_]u32{ 512, 128 }) |cols| {
-        for ([_]Kind{ .int4_generic_g32, .fp32, .fp16, .bf16 }) |kind| {
+        for ([_]Kind{ .int4_generic_g16, .fp32, .fp16, .bf16 }) |kind| {
             const fixture = try Fixture.init(ctx, cols, kind, uniformAffine(2));
             defer fixture.deinit();
             try checkMatvecQkv(ctx, fixture, false);
@@ -59,14 +61,16 @@ fn checkAffine(matched: bool) !void {
     // Individually vary scale/bias types in one projection/expert. In routed
     // gate/up this slot occurs as both gate and up, exercising all four dtype
     // guards; the shared expert keeps a wholly BF16 gate/up pair.
-    for ([_]u32{ 0, 1 }) |other_dtype| {
-        for ([_]bool{ false, true }) |vary_bias| {
-            var affines = uniformAffine(2);
-            if (vary_bias) affines[0].bias = other_dtype else affines[0].scale = other_dtype;
-            const fixture = try Fixture.init(ctx, 512, .int4_g64, affines);
-            defer fixture.deinit();
-            try checkMatvecQkv(ctx, fixture, true);
-            try checkRoutes(ctx, fixture, .none);
+    for ([_]Kind{ .int4_g64, .int4_g32 }) |fast_kind| {
+        for ([_]u32{ 0, 1 }) |other_dtype| {
+            for ([_]bool{ false, true }) |vary_bias| {
+                var affines = uniformAffine(2);
+                if (vary_bias) affines[0].bias = other_dtype else affines[0].scale = other_dtype;
+                const fixture = try Fixture.init(ctx, 512, fast_kind, affines);
+                defer fixture.deinit();
+                try checkMatvecQkv(ctx, fixture, true);
+                try checkRoutes(ctx, fixture, .none);
+            }
         }
     }
     // Preserve the original separate-dot behavior for incompatible geometry
@@ -75,6 +79,9 @@ fn checkAffine(matched: bool) !void {
     defer fixture.deinit();
     for ([_]UpFallback{ .columns, .rows, .unreserved }) |fallback|
         try checkRoutes(ctx, fixture, fallback);
+    const g32_fixture = try Fixture.init(ctx, 512, .int4_g32, uniformAffine(2));
+    defer g32_fixture.deinit();
+    try checkRoutes(ctx, g32_fixture, .group_mismatch);
 }
 
 fn writeFloat(buffer: metal.Buffer, index: usize, dtype: u32, value: f32) void {
@@ -94,6 +101,7 @@ fn writeFloat(buffer: metal.Buffer, index: usize, dtype: u32, value: f32) void {
 
 const Fixture = struct {
     cols: u32,
+    group_size: u32,
     affines: [3]Affine,
     quantized: metal.Buffer,
     floating: metal.Buffer,
@@ -104,8 +112,12 @@ const Fixture = struct {
 
     fn init(ctx: metal.Context, cols: u32, kind: Kind, affines: [3]Affine) !Fixture {
         const elements: usize = rows * cols;
-        const is_quantized = kind == .int4_g64 or kind == .int4_generic_g32;
-        const group_size: u32 = if (kind == .int4_generic_g32) 32 else 64;
+        const is_quantized = kind == .int4_g64 or kind == .int4_g32 or kind == .int4_generic_g16;
+        const group_size: u32 = switch (kind) {
+            .int4_g32 => 32,
+            .int4_generic_g16 => 16,
+            else => 64,
+        };
         const groups = elements / group_size;
         const quantized = try ctx.alloc(1 + 3 * elements / 8);
         errdefer quantized.deinit();
@@ -126,7 +138,7 @@ const Fixture = struct {
         for (x.floats(), 0..) |*value, col|
             value.* = @as(f32, @floatFromInt((col * 5 + col / 19) % 47)) / 29 - 0.8;
         const dtype: u32 = switch (kind) {
-            .int4_g64, .int4_generic_g32 => 3,
+            .int4_g64, .int4_g32, .int4_generic_g16 => 3,
             .fp32 => 0,
             .fp16 => 1,
             .bf16 => 2,
@@ -162,10 +174,10 @@ const Fixture = struct {
                 .group_size = if (is_quantized) group_size else 0,
                 .scale_dtype = affines[slot].scale,
                 .bias_dtype = affines[slot].bias,
-                .reserved = if (kind == .int4_g64) 1 else 0,
+                .reserved = if (kind == .int4_g64 or kind == .int4_g32) 1 else 0,
             };
         }
-        return .{ .cols = cols, .affines = affines, .quantized = quantized, .floating = floating, .scales = scales, .biases = biases, .x = x, .matrices = matrices };
+        return .{ .cols = cols, .group_size = group_size, .affines = affines, .quantized = quantized, .floating = floating, .scales = scales, .biases = biases, .x = x, .matrices = matrices };
     }
 
     fn deinit(self: Fixture) void {
@@ -222,7 +234,7 @@ fn checkMatvecQkv(ctx: metal.Context, fixture: Fixture, qmatvec: bool) !void {
         if (qmatvec) {
             poison(reference[0]);
             poison(actual[0]);
-            const p: metal.Params = .{ .offset = 4, .scale_offset = 4, .bias_offset = 8, .n = fixture.cols, .m = rows, .k = 64, .bits = 4, .dtype = 3, .scale_dtype = fixture.affines[0].scale, .bias_dtype = fixture.affines[0].bias };
+            const p: metal.Params = .{ .offset = 4, .scale_offset = 4, .bias_offset = 8, .n = fixture.cols, .m = rows, .k = fixture.group_size, .bits = 4, .dtype = 3, .scale_dtype = fixture.affines[0].scale, .bias_dtype = fixture.affines[0].bias };
             const threads = ((rows + tile - 1) / tile + 1) * 32;
             try ctx.dispatch(kernels.qmatvec[ti], &.{ fixture.quantized, fixture.scales, fixture.biases, fixture.x, reference[0] }, p, threads, 32);
             try ctx.dispatch(kernels.qmatvec_affine[ti], &.{ fixture.quantized, fixture.scales, fixture.biases, fixture.x, actual[0] }, p, threads, 32);
@@ -250,6 +262,7 @@ fn checkRoutes(ctx: metal.Context, fixture: Fixture, fallback: UpFallback) !void
             .columns => up.cols = 128,
             .rows => up.rows = 3,
             .unreserved => up.reserved = 0,
+            .group_mismatch => up.group_size = 64,
         }
         expert.* = .{ .gate = fixture.matrices[i], .up = up, .down = fixture.matrices[(i + 2) % 3] };
     }

@@ -70,6 +70,8 @@ pub const Knobs = struct {
     bf16_decode_vec: bool = false,
     /// Unified rows=1..8 hardware BF16 direct MMA across linear, bf16_projections and head_softcap.
     bf16_verify_mma: bool = false,
+    /// FP32-precision Q4 g64 MMA kernels for target rows=2..8 speculative verify + grouped MoE.
+    q4_verify_mma: bool = false,
     /// Spin-wait on Metal command buffer completion in DFlash 2 finishes.
     d2_spin: bool = false,
     /// Enable AngelSpec D-cut adaptive verification depth truncation when drafting.

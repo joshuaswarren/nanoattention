@@ -24,7 +24,7 @@ inline void staged_gate_up_prepared_fused(device const MLP *experts,
     if (group.x != threads || group.y != 1 || group.z != 1 ||
         grid.y != 1 || grid.z != 1 || grid.x % threads != 0 ||
         simd_width != 32 || simds != 16 / Rows ||
-        p.k == 0 || p.k % 64 != 0) return;
+        p.k == 0 || p.k % 32 != 0) return;
     uint groups_per_route = p.k / 16;
     uint route = group_id.x / groups_per_route;
     if (route > p.n) return;
@@ -32,7 +32,7 @@ inline void staged_gate_up_prepared_fused(device const MLP *experts,
     uint expert = route < p.n ? ids[route] : p.m;
     Matrix gate = experts[expert].gate, up = experts[expert].up;
     if (!prepared_matrix_valid(gate) || !prepared_matrix_valid(up) ||
-        gate.cols != up.cols || gate.rows != up.rows ||
+        gate.group_size != up.group_size || gate.cols != up.cols || gate.rows != up.rows ||
         gate.rows > p.k || gate.rows % 16 != 0 || first >= gate.rows) return;
 
     float gates[Rows], ups[Rows];

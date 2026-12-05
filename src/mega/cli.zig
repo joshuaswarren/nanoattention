@@ -24,6 +24,7 @@ pub const version = "0.3.6.1";
 const exact_preset = @embedFile("presets/exact.json");
 const mlx_preset = @embedFile("presets/mlx-prefill.json");
 const inkling_preset = @embedFile("presets/inkling.json");
+const qwen4_preset = @embedFile("presets/qwen4.json");
 
 extern "c" fn isatty(c_int) c_int;
 extern "c" fn read(c_int, [*]u8, usize) isize;
@@ -868,7 +869,10 @@ fn knobsFor(ctx: *Context, dir: []const u8, o: *const Options) !Knobs {
         const cfg_path = try std.fs.path.join(ctx.a, &.{ dir, "config.json" });
         if (loader.readFile(ctx.a, cfg_path)) |cfg| {
             if (exec.modelType(ctx.a, cfg)) |mt| {
-                if (std.mem.eql(u8, mt, "inkling2_loop")) preset_bytes = inkling_preset;
+                if (std.mem.eql(u8, mt, "inkling2_loop"))
+                    preset_bytes = inkling_preset
+                else if (std.mem.eql(u8, mt, "qwen4_moe") or std.mem.eql(u8, mt, "qwen4_moe_text"))
+                    preset_bytes = qwen4_preset;
             } else |_| {}
         } else |_| {}
     }
@@ -913,7 +917,7 @@ fn loadEngine(ctx: *Context, dir: []const u8, o: *const Options) !*loader.Loaded
     }) catch |err| fail("cannot load {s}: {s}", .{ dir, @errorName(err) });
 }
 
-fn loadDraft(ctx: *Context, engine: *const exec.Engine, o: *const Options) !?*dflash2.Draft {
+fn loadDraft(ctx: *Context, engine: *exec.Engine, o: *const Options) !?*dflash2.Draft {
     const dd = o.draft orelse return null;
     if (engine.batch < 8 and o.context >= 8) return fail("--draft requires batch >= 8 (check --knobs)", .{});
     return dflash2.Draft.init(ctx.gpa, engine, dd) catch |err| return fail("cannot load draft {s}: {s}", .{ dd, @errorName(err) });
@@ -1337,4 +1341,5 @@ test "the embedded presets are valid knob sets" {
     _ = try Knobs.parseJson(arena.allocator(), exact_preset);
     _ = try Knobs.parseJson(arena.allocator(), mlx_preset);
     _ = try Knobs.parseJson(arena.allocator(), inkling_preset);
+    _ = try Knobs.parseJson(arena.allocator(), qwen4_preset);
 }

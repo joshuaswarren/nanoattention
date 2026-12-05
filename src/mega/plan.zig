@@ -60,10 +60,20 @@ pub const Step = union(enum) {
     qkv_sconv_prep: u32,
     qkv_dyn_prep: u32,
     controller_merge_norm: struct { first: u32, ops_len: u32, round_out: bool },
+    router_topk: u32,
+    sh_scalar_route_softmax: u32,
+    gdn_prep_conv_silu: u32,
+    gdn_conv_delta: u32,
+    gdn_norm_gate: u32,
+    shared_gate_add: u32,
+    hyper_down_gate: u32,
+    hyper_up_mix: u32,
+    hyper_combine_norm: u32,
+    shared_combine_norm: u32,
 
     pub fn first(self: Step) u32 {
         return switch (self) {
-            .op, .glu, .norms, .conv, .gate, .attn_prep, .bf16_cast, .controller_merge, .head_softcap, .head_softcap_loopcd, .controller_depth_norms, .inkling_conv, .relative_gate, .qkvr_sconv_prep, .qkvr_dyn_prep, .qkv_sconv_prep, .qkv_dyn_prep => |i| i,
+            .op, .glu, .norms, .conv, .gate, .attn_prep, .bf16_cast, .controller_merge, .head_softcap, .head_softcap_loopcd, .controller_depth_norms, .inkling_conv, .relative_gate, .qkvr_sconv_prep, .qkvr_dyn_prep, .qkv_sconv_prep, .qkv_dyn_prep, .router_topk, .sh_scalar_route_softmax, .gdn_prep_conv_silu, .gdn_conv_delta, .gdn_norm_gate, .shared_gate_add, .hyper_down_gate, .hyper_up_mix, .hyper_combine_norm, .shared_combine_norm => |i| i,
             .add_norm => |m| m.first,
             .projections => |m| m.first,
             .bf16_projections => |m| m.first,
@@ -75,10 +85,10 @@ pub const Step = union(enum) {
         return switch (self) {
             .op => 1,
             .projections => |m| m.count,
-            .glu, .norms, .controller_merge, .head_softcap => 3,
+            .glu, .norms, .controller_merge, .head_softcap, .gdn_prep_conv_silu => 3,
             .head_softcap_loopcd => 7,
-            .conv, .relative_gate => 4,
-            .gate, .bf16_cast, .inkling_conv => 2,
+            .conv, .relative_gate, .shared_combine_norm, .gdn_conv_delta => 4,
+            .gate, .bf16_cast, .inkling_conv, .router_topk, .sh_scalar_route_softmax, .gdn_norm_gate, .shared_gate_add, .hyper_down_gate, .hyper_up_mix, .hyper_combine_norm => 2,
             .attn_prep => 6,
             .add_norm => |m| m.ops_len,
             .bf16_projections => |m| m.ops_len,
@@ -228,6 +238,57 @@ pub fn access(op: ir.Op, reads: *[3]?ir.View, writes: *?ir.View) void {
             reads[1] = m.weak;
             writes.* = m.out;
         },
+        .hyper_init => |h| {
+            reads[0] = h.x;
+            writes.* = h.out;
+        },
+        .hyper_low_gate => |h| {
+            reads[0] = h.down;
+            writes.* = h.out;
+        },
+        .hyper_mix => |h| {
+            reads[0] = h.normed;
+            reads[1] = h.gate;
+            writes.* = h.out;
+        },
+        .hyper_combine => |h| {
+            reads[0] = h.streams;
+            reads[1] = h.branch;
+            reads[2] = h.inject;
+            writes.* = h.streams;
+        },
+        .ple_hash => |p| {
+            reads[0] = p.tokens;
+            writes.* = p.out;
+        },
+        .ple_gather => |p| {
+            reads[0] = p.indices;
+            writes.* = p.out;
+        },
+        .ple_gate_conv => |p| {
+            reads[0] = p.key;
+            reads[1] = p.value;
+            reads[2] = p.streams;
+            writes.* = p.streams;
+        },
+        .route_topk_softmax => |r| {
+            reads[0] = r.logits;
+            writes.* = r.out;
+        },
+        .mlx_expert_gate_up => |e| {
+            reads[0] = e.x;
+            reads[1] = e.routes;
+            writes.* = e.out;
+        },
+        .mlx_expert_down => |e| {
+            reads[0] = e.x;
+            reads[1] = e.routes;
+            writes.* = e.out;
+        },
+        .qsa_attention => |a| {
+            reads[0] = a.in;
+            writes.* = a.out;
+        },
     }
 }
 
@@ -252,14 +313,15 @@ fn cacheView(p: *const ir.Program, id: ir.StateId) ir.View {
 }
 
 fn launchAccess(step: Step, p: *const ir.Program, info: []const WeightInfo) ?LaunchAccess {
+    _ = info;
     switch (step) {
         .op, .bf16_cast => |i| {
             const op = p.ops[i];
             switch (op) {
-                .linear => |l| if (!info[l.w].dense) return null,
-                .embed, .rmsnorm, .binary, .row_transform, .grouped_project, .concat, .activate,
+                .linear, .embed, .rmsnorm, .binary, .row_transform, .grouped_project, .concat, .activate,
                 .softcapped_swiglu, .depth_attention, .inkling_message_merge, .loopcd_contrast, .l2_clip, .route_topk,
-                .select_halves, .gated_delta_net,
+                .route_topk_softmax, .hyper_init, .hyper_low_gate, .hyper_mix, .hyper_combine,
+                .select_halves, .gated_delta_net, .mlx_expert_gate_up, .mlx_expert_down,
                 .store, .conv, .inkling_short_conv, .inkling_dynamic_conv => {},
                 else => return null,
             }
@@ -366,6 +428,135 @@ fn launchAccess(step: Step, p: *const ir.Program, info: []const WeightInfo) ?Lau
             }
             return out;
         },
+        .router_topk => |i| {
+            const l = p.ops[i].linear;
+            const r = p.ops[i + 1].route_topk_softmax;
+            var out: LaunchAccess = .{};
+            out.reads[0] = l.x;
+            out.writes[0] = r.out;
+            return out;
+        },
+        .sh_scalar_route_softmax => |i| {
+            const l = p.ops[i].linear;
+            const r = p.ops[i + 1].route_topk_softmax;
+            var out: LaunchAccess = .{};
+            out.reads[0] = l.x;
+            out.reads[1] = r.logits;
+            out.writes[0] = l.out;
+            out.writes[1] = r.out;
+            return out;
+        },
+        .gdn_prep_conv_silu => |i| {
+            const st = p.ops[i].store;
+            const cv = p.ops[i + 1].conv;
+            const act = p.ops[i + 2].activate;
+            const ring = cacheView(p, cv.src);
+            var out: LaunchAccess = .{};
+            out.reads[0] = st.src;
+            out.reads[1] = ring;
+            out.writes[0] = act.out;
+            out.writes[1] = ring;
+            return out;
+        },
+        .gdn_conv_delta => |i| {
+            const st = p.ops[i].store;
+            const cv = p.ops[i + 1].conv;
+            const g = p.ops[i + 3].gated_delta_net;
+            const ring = cacheView(p, cv.src);
+            const rec = cacheView(p, g.state);
+            var out: LaunchAccess = .{};
+            out.reads[0] = st.src;
+            out.reads[1] = ring;
+            out.reads[2] = g.a;
+            out.reads[3] = g.b;
+            out.reads[4] = rec;
+            out.writes[0] = g.out;
+            out.writes[1] = ring;
+            out.writes[2] = rec;
+            return out;
+        },
+        .gdn_norm_gate => |i| {
+            const n = p.ops[i].rmsnorm;
+            const b = p.ops[i + 1].binary;
+            var out: LaunchAccess = .{};
+            out.reads[0] = n.x;
+            out.reads[1] = b.b;
+            out.writes[0] = b.out;
+            return out;
+        },
+        .shared_gate_add => |i| {
+            const m0 = p.ops[i].binary;
+            const a1 = p.ops[i + 1].binary;
+            const other = if (sameView(a1.b, m0.out)) a1.a else a1.b;
+            var out: LaunchAccess = .{};
+            out.reads[0] = other;
+            out.reads[1] = m0.a;
+            out.reads[2] = m0.b;
+            out.writes[0] = a1.out;
+            return out;
+        },
+        .hyper_down_gate => |i| {
+            const l = p.ops[i].linear;
+            const h = p.ops[i + 1].hyper_low_gate;
+            var out: LaunchAccess = .{};
+            out.reads[0] = l.x;
+            out.writes[0] = h.out;
+            return out;
+        },
+        .hyper_up_mix => |i| {
+            const l = p.ops[i].linear;
+            const hm = p.ops[i + 1].hyper_mix;
+            var out: LaunchAccess = .{};
+            out.reads[0] = l.x;
+            out.reads[1] = hm.normed;
+            out.writes[0] = hm.out;
+            return out;
+        },
+        .glu => |i| {
+            const l0 = p.ops[i].linear;
+            const b = p.ops[i + 2].binary;
+            var out: LaunchAccess = .{};
+            out.reads[0] = l0.x;
+            out.writes[0] = b.out;
+            return out;
+        },
+        .projections => |m| {
+            if (m.count > 6) return null;
+            const l0 = p.ops[m.first].linear;
+            var out: LaunchAccess = .{};
+            out.reads[0] = l0.x;
+            for (0..m.count) |k| {
+                out.writes[k] = p.ops[m.first + k].linear.out;
+            }
+            return out;
+        },
+        .hyper_combine_norm => |i| {
+            const hc = p.ops[i].hyper_combine;
+            const n = p.ops[i + 1].rmsnorm;
+            var out: LaunchAccess = .{};
+            out.reads[0] = hc.streams;
+            out.reads[1] = hc.branch;
+            out.reads[2] = hc.inject;
+            out.writes[0] = hc.streams;
+            out.writes[1] = n.out;
+            return out;
+        },
+        .shared_combine_norm => |i| {
+            const m0 = p.ops[i].binary;
+            const a1 = p.ops[i + 1].binary;
+            const hc = p.ops[i + 2].hyper_combine;
+            const n = p.ops[i + 3].rmsnorm;
+            const other = if (sameView(a1.b, m0.out)) a1.a else a1.b;
+            var out: LaunchAccess = .{};
+            out.reads[0] = other;
+            out.reads[1] = m0.a;
+            out.reads[2] = m0.b;
+            out.reads[3] = hc.streams;
+            out.reads[4] = hc.inject;
+            out.writes[0] = hc.streams;
+            out.writes[1] = n.out;
+            return out;
+        },
         else => return null,
     }
 }
@@ -445,7 +636,7 @@ fn matchNorms(p: *const ir.Program, info: []const WeightInfo, i: u32) bool {
         .rmsnorm => |n| n,
         else => return false,
     };
-    if (n1.weight == null or n2.weight == null) return false;
+    if (n1.weight == null or n2.weight == null or n1.per_group_weight or n2.per_group_weight) return false;
     if (n1.round_normalized != .none or n2.round_normalized != .none) return false;
     if (info[n1.weight.?].buffer == 0 or info[n1.weight.?].buffer != info[n2.weight.?].buffer) return false;
     if (n1.group != n1.x.width or n2.group != n2.x.width or n1.group != n2.group or n1.eps != n2.eps) return false;
@@ -478,7 +669,7 @@ fn matchAddNorm(p: *const ir.Program, i: u32) ?@FieldType(Step, "add_norm") {
         else => return null,
     };
     const w = norm.group;
-    if (w == 0 or (w != 2048 and (w % 4 != 0 or w > 4096)) or !sameView(norm.x, add.out)) return null;
+    if (w == 0 or norm.per_group_weight or (w != 2048 and (w % 4 != 0 or w > 4096)) or !sameView(norm.x, add.out)) return null;
     if (norm.weight == null and w == 2048) return null;
     if (add.a.width != w or add.b.width != w or add.out.width != w) return null;
     if (overlaps(add.a, add.out) and !sameView(add.a, add.out)) return null;
@@ -537,6 +728,85 @@ fn matchProjections(p: *const ir.Program, info: []const WeightInfo, i: u32) u32 
     return if (n >= 2) n else 0;
 }
 
+fn matchGdnPrepConvSilu(p: *const ir.Program, i: u32) bool {
+    if (!sameSide(p, i, 3) or hasTraceBetween(p, i, i + 2)) return false;
+    const st = switch (p.ops[i]) {
+        .store => |v| v,
+        else => return false,
+    };
+    const cv = switch (p.ops[i + 1]) {
+        .conv => |v| v,
+        else => return false,
+    };
+    const act = switch (p.ops[i + 2]) {
+        .activate => |v| v,
+        else => return false,
+    };
+    if (p.states[st.dst].kind != .ring or cv.src != st.dst or cv.taps == 0 or cv.taps > 8) return false;
+    if (st.src.width != p.states[cv.src].width or cv.out.width != st.src.width) return false;
+    if (act.kind != .silu or !sameView(act.x, cv.out) or overlaps(act.out, st.src)) return false;
+    return deadAfter(p, cv.out, i + 2);
+}
+
+fn matchGdnConvDelta(p: *const ir.Program, i: u32) bool {
+    if (!sameSide(p, i, 4) or hasTraceBetween(p, i, i + 3)) return false;
+    if (!matchGdnPrepConvSilu(p, i)) return false;
+    if (p.ops[i + 1].conv.taps != 4) return false;
+    const g = switch (p.ops[i + 3]) {
+        .gated_delta_net => |v| v,
+        else => return false,
+    };
+    const st = p.ops[i].store;
+    const act = p.ops[i + 2].activate;
+    if (!sameView(g.qkv, act.out)) return false;
+    if (overlaps(g.out, st.src) or overlaps(g.out, g.a) or overlaps(g.out, g.b)) return false;
+    return deadAfter(p, act.out, i + 3);
+}
+
+fn matchGdnNormGate(p: *const ir.Program, i: u32) bool {
+    if (!sameSide(p, i, 2) or hasTraceBetween(p, i, i + 1)) return false;
+    const n = switch (p.ops[i]) {
+        .rmsnorm => |v| v,
+        else => return false,
+    };
+    const b = switch (p.ops[i + 1]) {
+        .binary => |v| v,
+        else => return false,
+    };
+    if (n.per_group_weight or n.weight == null or n.round_normalized != .none) return false;
+    if (n.group != 128 or n.x.width % 128 != 0 or !sameView(b.a, n.out)) return false;
+    if (b.kind != .mul or b.a_act != .identity or (b.b_act != .silu and b.b_act != .sigmoid) or b.b_every != 1 or b.b.width != n.x.width) return false;
+    if (overlaps(b.out, n.x) or overlaps(b.out, b.b)) return false;
+    return deadAfter(p, n.out, i + 1);
+}
+
+fn matchRouterTopk(p: *const ir.Program, info: []const WeightInfo, i: u32) bool {
+    if (!sameSide(p, i, 2) or hasTraceBetween(p, i, i + 1)) return false;
+    const l = linearOf(p.ops[i]) orelse return false;
+    const r = switch (p.ops[i + 1]) {
+        .route_topk_softmax => |v| v,
+        else => return false,
+    };
+    if (info[l.w].q4 or !info[l.w].dense) return false;
+    if (l.x.width > 4096 or l.out.width > 32 or r.experts != l.out.width or r.top_k == 0 or r.top_k > 16) return false;
+    if (!sameView(r.logits, l.out) or overlaps(r.out, l.x)) return false;
+    return deadAfter(p, l.out, i + 1);
+}
+
+fn matchShScalarRouteSoftmax(p: *const ir.Program, info: []const WeightInfo, i: u32) bool {
+    if (!sameSide(p, i, 2) or hasTraceBetween(p, i, i + 1)) return false;
+    const l = linearOf(p.ops[i]) orelse return false;
+    const r = switch (p.ops[i + 1]) {
+        .route_topk_softmax => |v| v,
+        else => return false,
+    };
+    if (!info[l.w].q4 or info[l.w].group != 64) return false;
+    if (l.out.width != 1 or l.x.width < 1024 or l.x.width % 1024 != 0) return false;
+    if (r.experts == 0 or r.experts > 256 or r.top_k == 0 or r.top_k > 16) return false;
+    if (overlaps(l.out, r.logits) or overlaps(l.out, r.out) or overlaps(r.out, l.x)) return false;
+    return true;
+}
+
 fn matchConv(p: *const ir.Program, i: u32) bool {
     if (!sameSide(p, i, 4)) return false;
     const m0 = switch (p.ops[i]) {
@@ -581,6 +851,98 @@ fn matchGate(p: *const ir.Program, i: u32) bool {
     return deadAfter(p, a.out, i + 1);
 }
 
+fn matchSharedGateAdd(p: *const ir.Program, i: u32) bool {
+    if (!sameSide(p, i, 2) or hasTraceBetween(p, i, i + 1)) return false;
+    const m0 = switch (p.ops[i]) {
+        .binary => |v| v,
+        else => return false,
+    };
+    const a1 = switch (p.ops[i + 1]) {
+        .binary => |v| v,
+        else => return false,
+    };
+    if (m0.kind != .mul or m0.a_act != .identity or m0.b_act != .sigmoid) return false;
+    if (m0.b.width != 1 or m0.b_every != m0.a.width or m0.a.width == 0 or m0.a.width % 4 != 0) return false;
+    if (overlaps(m0.out, m0.a) or overlaps(m0.out, m0.b)) return false;
+    if (a1.kind != .add or a1.a_act != .identity or a1.b_act != .identity) return false;
+    const other = if (sameView(a1.b, m0.out) and !sameView(a1.a, m0.out))
+        a1.a
+    else if (sameView(a1.a, m0.out) and !sameView(a1.b, m0.out))
+        a1.b
+    else
+        return false;
+    if (other.width != m0.a.width or a1.out.width != m0.a.width) return false;
+    if (overlaps(other, m0.out)) return false;
+    return deadAfter(p, m0.out, i + 1);
+}
+
+fn matchSharedCombineNorm(p: *const ir.Program, i: u32) bool {
+    if (!sameSide(p, i, 4) or hasTraceBetween(p, i, i + 3)) return false;
+    if (!matchSharedGateAdd(p, i)) return false;
+    const m0 = p.ops[i].binary;
+    const a1 = p.ops[i + 1].binary;
+    const other = if (sameView(a1.b, m0.out)) a1.a else a1.b;
+    const hc = switch (p.ops[i + 2]) {
+        .hyper_combine => |v| v,
+        else => return false,
+    };
+    const n = switch (p.ops[i + 3]) {
+        .rmsnorm => |v| v,
+        else => return false,
+    };
+    if (!sameView(hc.branch, a1.out) or !deadAfter(p, a1.out, i + 3)) return false;
+    if (!n.per_group_weight or n.group == 0 or n.group != hc.branch.width) return false;
+    if (!sameView(n.x, hc.streams) or hc.streams.width != hc.inject.width * n.group) return false;
+    if (overlaps(hc.streams, hc.branch) or overlaps(hc.streams, hc.inject)) return false;
+    if (overlaps(hc.streams, other) or overlaps(hc.streams, m0.a) or overlaps(hc.streams, m0.b)) return false;
+    if (overlaps(n.out, hc.streams) or overlaps(n.out, hc.branch) or overlaps(n.out, hc.inject)) return false;
+    if (overlaps(n.out, other) or overlaps(n.out, m0.a) or overlaps(n.out, m0.b)) return false;
+    return true;
+}
+
+fn matchHyperDownGate(p: *const ir.Program, info: []const WeightInfo, i: u32) bool {
+    if (!sameSide(p, i, 2) or hasTraceBetween(p, i, i + 1)) return false;
+    const l = linearOf(p.ops[i]) orelse return false;
+    if (!info[l.w].q4 or info[l.w].group != 64) return false;
+    const h = switch (p.ops[i + 1]) {
+        .hyper_low_gate => |v| v,
+        else => return false,
+    };
+    if (h.low_width == 0 or h.streams == 0) return false;
+    return sameView(h.down, l.out) and sameView(h.out, l.out) and !overlaps(l.out, l.x);
+}
+
+fn matchHyperUpMix(p: *const ir.Program, info: []const WeightInfo, i: u32) bool {
+    if (!sameSide(p, i, 2) or hasTraceBetween(p, i, i + 1)) return false;
+    const l = linearOf(p.ops[i]) orelse return false;
+    if (!info[l.w].q4 or info[l.w].group != 64 or l.x.width % 128 != 0) return false;
+    const hm = switch (p.ops[i + 1]) {
+        .hyper_mix => |v| v,
+        else => return false,
+    };
+    if (hm.streams != 4 or hm.out.width == 0 or l.out.width != hm.out.width * hm.streams) return false;
+    if (!sameView(hm.gate, l.out) or overlaps(hm.out, l.x) or overlaps(hm.out, hm.normed)) return false;
+    if (overlaps(l.out, l.x) or overlaps(l.out, hm.normed)) return false;
+    return deadAfter(p, l.out, i + 1);
+}
+
+fn matchHyperCombineNorm(p: *const ir.Program, i: u32) bool {
+    if (!sameSide(p, i, 2) or hasTraceBetween(p, i, i + 1)) return false;
+    const hc = switch (p.ops[i]) {
+        .hyper_combine => |v| v,
+        else => return false,
+    };
+    const n = switch (p.ops[i + 1]) {
+        .rmsnorm => |v| v,
+        else => return false,
+    };
+    if (!n.per_group_weight or n.group == 0 or n.group != hc.branch.width) return false;
+    if (!sameView(n.x, hc.streams) or hc.streams.width != hc.inject.width * n.group) return false;
+    if (overlaps(hc.streams, hc.branch) or overlaps(hc.streams, hc.inject)) return false;
+    if (overlaps(n.out, hc.streams) or overlaps(n.out, hc.branch) or overlaps(n.out, hc.inject)) return false;
+    return true;
+}
+
 // ---- decode search ----
 
 /// rmsnorm(q in place), rmsnorm(k in place) per head of `dim`, rope(q), rope(k)
@@ -611,7 +973,7 @@ fn matchAttnPrep(p: *const ir.Program, i: u32) bool {
         .store => |st| st,
         else => return false,
     };
-    if (n1.weight == null or n2.weight == null or !sameView(n1.x, n1.out) or !sameView(n2.x, n2.out)) return false;
+    if (n1.weight == null or n2.weight == null or n1.per_group_weight or n2.per_group_weight or !sameView(n1.x, n1.out) or !sameView(n2.x, n2.out)) return false;
     if (n1.round_normalized != .none or n2.round_normalized != .none) return false;
     if (n1.eps != n2.eps or n1.group != r1.dim or n2.group != r1.dim) return false;
     if (!sameView(r1.x, n1.x) or !sameView(r2.x, n2.x) or r2.dim != r1.dim or r2.rot != r1.rot or r2.freqs != r1.freqs or r2.fast_trig != r1.fast_trig) return false;
@@ -627,7 +989,7 @@ fn matchAttnPrep(p: *const ir.Program, i: u32) bool {
 fn matchBf16Cast(p: *const ir.Program, info: []const WeightInfo, i: u32) bool {
     if (!sameSide(p, i, 2)) return false;
     const out = switch (p.ops[i]) {
-        .rmsnorm => |n| n.out,
+        .rmsnorm => |n| if (n.per_group_weight) return false else n.out,
         .linear => |l| if (info[l.w].dense) l.out else return false,
         .binary => |b| b.out,
         .l2_clip => |c| c.out,
@@ -1055,10 +1417,24 @@ pub fn build(a: std.mem.Allocator, p: *const ir.Program, fusion: Fusion, info: [
             if (fusion.bf16_cast and matchBf16Cast(p, info, i)) break :blk .{ .bf16_cast = i };
             if (fusion.norms and matchNorms(p, info, i)) break :blk .{ .norms = i };
             if (fusion.glu and matchGlu(p, info, i)) break :blk .{ .glu = i };
-            if (fusion.conv and matchConv(p, i)) break :blk .{ .conv = i };
-            if (fusion.gate and matchGate(p, i)) break :blk .{ .gate = i };
+            if (fusion.conv) {
+                if (matchGdnConvDelta(p, i)) break :blk .{ .gdn_conv_delta = i };
+                if (matchGdnPrepConvSilu(p, i)) break :blk .{ .gdn_prep_conv_silu = i };
+                if (matchConv(p, i)) break :blk .{ .conv = i };
+            }
+            if (fusion.gate) {
+                if (matchHyperDownGate(p, info, i)) break :blk .{ .hyper_down_gate = i };
+                if (matchHyperUpMix(p, info, i)) break :blk .{ .hyper_up_mix = i };
+                if (matchSharedCombineNorm(p, i)) break :blk .{ .shared_combine_norm = i };
+                if (matchHyperCombineNorm(p, i)) break :blk .{ .hyper_combine_norm = i };
+                if (matchSharedGateAdd(p, i)) break :blk .{ .shared_gate_add = i };
+                if (matchGdnNormGate(p, i)) break :blk .{ .gdn_norm_gate = i };
+                if (matchGate(p, i)) break :blk .{ .gate = i };
+            }
             if (fusion.attn_prep and matchAttnPrep(p, i)) break :blk .{ .attn_prep = i };
             if (fusion.projections) {
+                if (matchShScalarRouteSoftmax(p, info, i)) break :blk .{ .sh_scalar_route_softmax = i };
+                if (matchRouterTopk(p, info, i)) break :blk .{ .router_topk = i };
                 const n = matchProjections(p, info, i);
                 if (n >= 2) break :blk .{ .projections = .{ .first = i, .count = n } };
             }

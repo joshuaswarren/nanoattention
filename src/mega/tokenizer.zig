@@ -15,10 +15,11 @@ const std = @import("std");
 const tables = @import("unicode_tables.zig");
 const Allocator = std.mem.Allocator;
 
-/// Supported pre-tokenizer regexes (Llama 3 / LFM3, and o200k_base / Inkling 2 Mini).
+/// Supported pre-tokenizer regexes (Llama 3 / LFM3, o200k_base / Inkling 2 Mini, and Qwen4).
 pub const split_pattern = "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?\\p{L}+|\\p{N}{1,3}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+";
 pub const o200k_split_pattern = "[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]*[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?|[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]+[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?|\\p{N}{1,3}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n/]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+";
-pub const SplitPattern = enum { llama3, o200k };
+pub const qwen4_split_pattern = "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?[\\p{L}\\p{M}]+|\\p{N}| ?[^\\s\\p{L}\\p{M}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+";
+pub const SplitPattern = enum { llama3, o200k, qwen4 };
 
 pub const replacement = "\u{FFFD}";
 
@@ -430,6 +431,75 @@ pub fn pieceEndO200k(s: []const u8, i: usize) usize {
     return j;
 }
 
+inline fn isQwen4LetterOrMark(k: O200kClass) bool {
+    return isO200kLetter(k) or k == .mark;
+}
+
+/// Exact hand-matched Qwen4 Split regex starting at `i` (< s.len) of valid UTF-8.
+pub fn pieceEndQwen4(s: []const u8, i: usize) usize {
+    const c0 = cpAt(s, i);
+    const k0 = o200kClassOf(c0.cp);
+    const j1 = i + c0.len;
+
+    if (matchContraction(s, i)) |end| return end;
+
+    // [^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+
+    var word_start: ?usize = null;
+    if (isQwen4LetterOrMark(k0)) {
+        word_start = j1;
+    } else if (c0.cp != '\r' and c0.cp != '\n' and !isO200kLetter(k0) and k0 != .number and j1 < s.len) {
+        const c1 = cpAt(s, j1);
+        if (isQwen4LetterOrMark(o200kClassOf(c1.cp))) word_start = j1 + c1.len;
+    }
+    if (word_start) |start| {
+        var j = start;
+        while (j < s.len) {
+            const c = cpAt(s, j);
+            if (!isQwen4LetterOrMark(o200kClassOf(c.cp))) break;
+            j += c.len;
+        }
+        return j;
+    }
+
+    // \p{N}
+    if (k0 == .number) return j1;
+
+    // ' '?[^\s\p{L}\p{M}\p{N}]+[\r\n]*
+    var other_start: ?usize = null;
+    if (k0 == .other) {
+        other_start = j1;
+    } else if (c0.cp == ' ' and j1 < s.len) {
+        const c1 = cpAt(s, j1);
+        if (o200kClassOf(c1.cp) == .other) other_start = j1 + c1.len;
+    }
+    if (other_start) |start| {
+        var j = start;
+        while (j < s.len) {
+            const c = cpAt(s, j);
+            if (o200kClassOf(c.cp) != .other) break;
+            j += c.len;
+        }
+        while (j < s.len and (s[j] == '\r' or s[j] == '\n')) j += 1;
+        return j;
+    }
+
+    // \s*[\r\n]+ | \s+(?!\S) | \s+
+    var j = j1;
+    var last = i;
+    var newline: ?usize = if (c0.cp == '\r' or c0.cp == '\n') i else null;
+    while (j < s.len) {
+        const c = cpAt(s, j);
+        if (o200kClassOf(c.cp) != .space) break;
+        if (c.cp == '\r' or c.cp == '\n') newline = j;
+        last = j;
+        j += c.len;
+    }
+    if (newline) |p| return p + 1;
+    if (j == s.len) return j;
+    if (last > i) return last;
+    return j;
+}
+
 // ---- the tokenizer ----
 
 const Merge = struct { rank: u32, id: u32 };
@@ -547,8 +617,11 @@ pub const Tokenizer = struct {
         const m = model.object;
         const ty = typeName(model);
         if (!std.mem.eql(u8, ty, "BPE")) return diag.fail("model \"{s}\" is not supported (only BPE)", .{ty});
-        for ([_][]const u8{ "dropout", "unk_token", "continuing_subword_prefix", "end_of_word_suffix" }) |key| {
+        for ([_][]const u8{ "dropout", "unk_token" }) |key| {
             if (m.get(key)) |v| if (v != .null) return diag.fail("BPE \"{s}\" is not supported (only null)", .{key});
+        }
+        for ([_][]const u8{ "continuing_subword_prefix", "end_of_word_suffix" }) |key| {
+            if (m.get(key)) |v| if (v != .null and (v != .string or v.string.len != 0)) return diag.fail("BPE \"{s}\" is not supported (only null or empty)", .{key});
         }
         if (m.get("byte_fallback")) |v| if (v != .bool or v.bool) return diag.fail("BPE byte_fallback is not supported", .{});
         if (m.get("ignore_merges")) |v| {
@@ -715,7 +788,11 @@ pub const Tokenizer = struct {
     fn pretokenized(self: *const Tokenizer, gpa: Allocator, text: []const u8, sc: *Scratch, out: *std.ArrayList(u32)) !void {
         var i: usize = 0;
         while (i < text.len) {
-            const end = if (self.split == .o200k) pieceEndO200k(text, i) else pieceEnd(text, i);
+            const end = switch (self.split) {
+                .llama3 => pieceEnd(text, i),
+                .o200k => pieceEndO200k(text, i),
+                .qwen4 => pieceEndQwen4(text, i),
+            };
             try self.bpe(gpa, text[i..end], sc, out);
             i = end;
         }
@@ -856,8 +933,10 @@ fn checkPreTokenizer(v: ?std.json.Value, diag: *Diagnostic) !SplitPattern {
         .llama3
     else if (std.mem.eql(u8, regex.?.string, o200k_split_pattern))
         .o200k
+    else if (std.mem.eql(u8, regex.?.string, qwen4_split_pattern))
+        .qwen4
     else
-        return diag.fail("Split regex {s} is not implemented (only Llama 3 and o200k_base patterns are)", .{trunc(regex.?.string)});
+        return diag.fail("Split regex {s} is not implemented (only Llama 3, o200k_base, and Qwen4 patterns are)", .{trunc(regex.?.string)});
     const behavior = split.object.get("behavior") orelse .null;
     if (behavior != .string or !std.mem.eql(u8, behavior.string, "Isolated")) return diag.fail("Split behavior must be Isolated", .{});
     if (split.object.get("invert")) |inv| if (inv != .bool or inv.bool) return diag.fail("Split invert is not supported", .{});

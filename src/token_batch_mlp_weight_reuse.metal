@@ -12,10 +12,10 @@
 
 inline bool mlpw2_shareable(Matrix m) {
 #if FLINT_MLX_MATH
-    return m.reserved == 1 && m.bits == 4 && m.group_size == 64 &&
-           m.cols != 0 && m.cols % 64 == 0 && m.w && m.scales && m.biases &&
+    return m.reserved == 1 && m.bits == 4 && fast_int4_group(m.group_size) &&
+           m.cols != 0 && m.cols % m.group_size == 0 && m.w && m.scales && m.biases &&
            m.scale_dtype <= 2 && m.bias_dtype <= 2 &&
-           ulong(m.rows) * (m.cols / 64) <= 0x100000000ul;
+           ulong(m.rows) * (m.cols / m.group_size) <= 0x100000000ul;
 #else
     return false;
 #endif
@@ -52,7 +52,9 @@ inline void mlpw2_dot(Matrix a, Matrix b, device const float *x0,
         #pragma unroll
         for (uint which = 0; which < Count; ++which) {
             Matrix m = which == 0 ? a : b;
-            uint row_words = m.cols / 8, row_groups = m.cols / 64;
+            uint group_shift = m.group_size == 32u ? 5u : 6u;
+            uint seg_shift = group_shift - 4u;
+            uint row_words = m.cols / 8, row_groups = m.cols >> group_shift;
             device const uint *packed = (device const uint *)m.w;
             #pragma unroll
             for (uint r = 0; r < Rows; ++r) {
@@ -60,7 +62,7 @@ inline void mlpw2_dot(Matrix a, Matrix b, device const float *x0,
                 if (row >= m.rows) continue;
                 ulong base = ulong(row) * row_words + segment * 2;
                 uint codes0 = packed[base], codes1 = packed[base + 1];
-                uint group = row * row_groups + segment / 4;
+                uint group = row * row_groups + (segment >> seg_shift);
                 float scale = weight(m.scales, 0, m.scale_dtype, group);
                 float bias = weight(m.biases, 0, m.bias_dtype, group);
                 float dot0 = 0, dot1 = 0;

@@ -5,21 +5,22 @@
 // This changes only integer addressing/trip counts, with explicit outer unroll;
 // no math mode, reduction, sigmoid, mixture or residual-order changes.
 
-template<uint Rows, uint K>
+template<uint Rows, uint K, uint GroupSize>
 inline void matrix_dot_rows_width(Matrix m, device const float *x,
                             uint first, uint lane, thread float *sums) {
     static_assert(Rows == RESIDENT_ROW_TILE_1 || Rows == RESIDENT_ROW_TILE_2 ||
                   Rows == RESIDENT_ROW_TILE_4 || Rows == RESIDENT_ROW_TILE_8, "Uncertified row tile");
+    static_assert(GroupSize == 32u || GroupSize == 64u, "Unsupported fixed group size");
     #pragma unroll
     for (uint r = 0; r < Rows; ++r) sums[r] = 0;
-    if (m.reserved != 1) {
+    if (m.reserved != 1 || m.group_size != GroupSize) {
         #pragma unroll
         for (uint r = 0; r < Rows; ++r)
             if (first + r < m.rows) sums[r] = matrix_dot(m, x, first + r, lane);
         return;
     }
     static_assert(K == 512 || K == 1024 || K == 2048 || K == 4096 || K == 6144, "Unsupported fixed width");
-    constexpr uint row_words = K / 8, row_groups = K / 64;
+    constexpr uint row_words = K / 8, row_groups = K / GroupSize, segs_per_group = GroupSize / 16u;
     device const uint *packed = (device const uint *)m.w;
     // Every lane visits precisely the same ordered segments as the generic loop.
     #pragma unroll
@@ -51,7 +52,7 @@ inline void matrix_dot_rows_width(Matrix m, device const float *x,
             if (row >= m.rows) continue;
             ulong base = ulong(row) * row_words + segment * 2;
             uint codes0 = packed[base], codes1 = packed[base + 1];
-            uint group = row * row_groups + segment / 4;
+            uint group = row * row_groups + segment / segs_per_group;
             float scale = weight(m.scales, 0, m.scale_dtype, group);
             float bias = weight(m.biases, 0, m.bias_dtype, group);
             float dot = 0;
@@ -84,21 +85,33 @@ template<uint Rows>
 inline void matrix_dot_rows_fixed(Matrix m, device const float *x,
                                   uint first, uint lane, thread float *sums) {
     if (m.reserved == 1) {
-        switch (m.cols) {
-            case 512: matrix_dot_rows_width<Rows, 512>(m, x, first, lane, sums); return;
-            case 1024: matrix_dot_rows_width<Rows, 1024>(m, x, first, lane, sums); return;
-            case 2048: matrix_dot_rows_width<Rows, 2048>(m, x, first, lane, sums); return;
-            case 4096: matrix_dot_rows_width<Rows, 4096>(m, x, first, lane, sums); return;
-            case 6144: matrix_dot_rows_width<Rows, 6144>(m, x, first, lane, sums); return;
+        if (m.group_size == 64u) {
+            switch (m.cols) {
+                case 512: matrix_dot_rows_width<Rows, 512, 64u>(m, x, first, lane, sums); return;
+                case 1024: matrix_dot_rows_width<Rows, 1024, 64u>(m, x, first, lane, sums); return;
+                case 2048: matrix_dot_rows_width<Rows, 2048, 64u>(m, x, first, lane, sums); return;
+                case 4096: matrix_dot_rows_width<Rows, 4096, 64u>(m, x, first, lane, sums); return;
+                case 6144: matrix_dot_rows_width<Rows, 6144, 64u>(m, x, first, lane, sums); return;
+            }
+        } else if (m.group_size == 32u) {
+            switch (m.cols) {
+                case 512: matrix_dot_rows_width<Rows, 512, 32u>(m, x, first, lane, sums); return;
+                case 1024: matrix_dot_rows_width<Rows, 1024, 32u>(m, x, first, lane, sums); return;
+                case 2048: matrix_dot_rows_width<Rows, 2048, 32u>(m, x, first, lane, sums); return;
+                case 4096: matrix_dot_rows_width<Rows, 4096, 32u>(m, x, first, lane, sums); return;
+                case 6144: matrix_dot_rows_width<Rows, 6144, 32u>(m, x, first, lane, sums); return;
+            }
         }
     }
     matrix_dot_rows<Rows>(m, x, first, lane, sums);
 }
 
-template<uint Rows, uint K>
+template<uint Rows, uint K, uint GroupSize>
 inline void matrix_gate_up_rows_width(Matrix gate, Matrix up, device const float *x,
                                 uint first, uint lane, thread float *gates, thread float *ups) {
-    if (gate.reserved != 1 || up.reserved != 1 || gate.cols != up.cols || gate.rows != up.rows) {
+    static_assert(GroupSize == 32u || GroupSize == 64u, "Unsupported fixed group size");
+    if (gate.reserved != 1 || up.reserved != 1 || gate.group_size != GroupSize || up.group_size != GroupSize ||
+        gate.cols != up.cols || gate.rows != up.rows) {
         matrix_dot_rows<Rows>(gate, x, first, lane, gates);
         matrix_dot_rows<Rows>(up, x, first, lane, ups);
         return;
@@ -106,7 +119,7 @@ inline void matrix_gate_up_rows_width(Matrix gate, Matrix up, device const float
     #pragma unroll
     for (uint r = 0; r < Rows; ++r) { gates[r] = 0; ups[r] = 0; }
     static_assert(K == 512 || K == 1024 || K == 2048 || K == 4096 || K == 6144, "Unsupported fixed width");
-    constexpr uint row_words = K / 8, row_groups = K / 64;
+    constexpr uint row_words = K / 8, row_groups = K / GroupSize, segs_per_group = GroupSize / 16u;
     device const uint *gw = (device const uint *)gate.w;
     device const uint *uw = (device const uint *)up.w;
     // Every lane visits precisely the same ordered segments as the generic loop.
@@ -139,7 +152,7 @@ inline void matrix_gate_up_rows_width(Matrix gate, Matrix up, device const float
             if (row >= gate.rows) continue;
             ulong base = ulong(row) * row_words + segment * 2;
             uint g0 = gw[base], g1 = gw[base + 1], u0 = uw[base], u1 = uw[base + 1];
-            uint group = row * row_groups + segment / 4;
+            uint group = row * row_groups + segment / segs_per_group;
             float gd = 0, ud = 0;
 #if FLINT_MLX_MATH
             #pragma unroll
@@ -182,13 +195,24 @@ inline void matrix_gate_up_rows_width(Matrix gate, Matrix up, device const float
 template<uint Rows>
 inline void matrix_gate_up_rows_fixed(Matrix gate, Matrix up, device const float *x,
                                       uint first, uint lane, thread float *gates, thread float *ups) {
-    if (gate.reserved == 1 && up.reserved == 1 && gate.cols == up.cols && gate.rows == up.rows) {
-        switch (gate.cols) {
-            case 512: matrix_gate_up_rows_width<Rows, 512>(gate, up, x, first, lane, gates, ups); return;
-            case 1024: matrix_gate_up_rows_width<Rows, 1024>(gate, up, x, first, lane, gates, ups); return;
-            case 2048: matrix_gate_up_rows_width<Rows, 2048>(gate, up, x, first, lane, gates, ups); return;
-            case 4096: matrix_gate_up_rows_width<Rows, 4096>(gate, up, x, first, lane, gates, ups); return;
-            case 6144: matrix_gate_up_rows_width<Rows, 6144>(gate, up, x, first, lane, gates, ups); return;
+    if (gate.reserved == 1 && up.reserved == 1 && gate.group_size == up.group_size &&
+        gate.cols == up.cols && gate.rows == up.rows) {
+        if (gate.group_size == 64u) {
+            switch (gate.cols) {
+                case 512: matrix_gate_up_rows_width<Rows, 512, 64u>(gate, up, x, first, lane, gates, ups); return;
+                case 1024: matrix_gate_up_rows_width<Rows, 1024, 64u>(gate, up, x, first, lane, gates, ups); return;
+                case 2048: matrix_gate_up_rows_width<Rows, 2048, 64u>(gate, up, x, first, lane, gates, ups); return;
+                case 4096: matrix_gate_up_rows_width<Rows, 4096, 64u>(gate, up, x, first, lane, gates, ups); return;
+                case 6144: matrix_gate_up_rows_width<Rows, 6144, 64u>(gate, up, x, first, lane, gates, ups); return;
+            }
+        } else if (gate.group_size == 32u) {
+            switch (gate.cols) {
+                case 512: matrix_gate_up_rows_width<Rows, 512, 32u>(gate, up, x, first, lane, gates, ups); return;
+                case 1024: matrix_gate_up_rows_width<Rows, 1024, 32u>(gate, up, x, first, lane, gates, ups); return;
+                case 2048: matrix_gate_up_rows_width<Rows, 2048, 32u>(gate, up, x, first, lane, gates, ups); return;
+                case 4096: matrix_gate_up_rows_width<Rows, 4096, 32u>(gate, up, x, first, lane, gates, ups); return;
+                case 6144: matrix_gate_up_rows_width<Rows, 6144, 32u>(gate, up, x, first, lane, gates, ups); return;
+            }
         }
     }
     matrix_gate_up_rows<Rows>(gate, up, x, first, lane, gates, ups);
@@ -200,8 +224,9 @@ inline void staged_qmatvec_fixed(device const uchar *w, device const uchar *scal
                             device float *out, constant P &p, uint i, uint lane) {
     uint first = (i / 32) * Rows;
     if (first >= p.m) return;
+    uint group_size = fast_int4_group(p.k) ? p.k : 64u;
     Matrix m = { w + p.offset, scales + p.scale_offset, biases + p.bias_offset,
-                 p.m, p.n, p.dtype, 4, 64, p.scale_dtype, p.bias_dtype, 1 };
+                 p.m, p.n, p.dtype, 4, group_size, p.scale_dtype, p.bias_dtype, 1 };
     float sums[Rows];
     matrix_dot_rows_fixed<Rows>(m, x, first, lane, sums);
     #pragma unroll

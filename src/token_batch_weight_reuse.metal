@@ -13,10 +13,10 @@ inline bool token_weight2_matrix(Matrix m) {
 #if !FLINT_MLX_MATH
     return false; // This candidate is deliberately matched-math only.
 #else
-    return m.reserved == 1 && m.bits == 4 && m.group_size == 64 &&
-           m.cols != 0 && m.cols % 64 == 0 && m.w && m.scales && m.biases &&
+    return m.reserved == 1 && m.bits == 4 && fast_int4_group(m.group_size) &&
+           m.cols != 0 && m.cols % m.group_size == 0 && m.w && m.scales && m.biases &&
            m.scale_dtype <= 2 && m.bias_dtype <= 2 &&
-           ulong(m.rows) * (m.cols / 64) <= 0x100000000ul;
+           ulong(m.rows) * (m.cols / m.group_size) <= 0x100000000ul;
 #endif
 }
 
@@ -30,7 +30,9 @@ inline void token_weight2_rows(Matrix m, device const float *x0,
     float sums0[Rows], sums1[Rows];
     #pragma unroll
     for (uint r = 0; r < Rows; ++r) { sums0[r] = 0; sums1[r] = 0; }
-    uint row_words = m.cols / 8, row_groups = m.cols / 64;
+    uint group_shift = m.group_size == 32u ? 5u : 6u;
+    uint seg_shift = group_shift - 4u;
+    uint row_words = m.cols / 8, row_groups = m.cols >> group_shift;
     device const uint *packed = (device const uint *)m.w;
     for (uint segment = lane; segment < m.cols / 16; segment += 32) {
         float values0[16], values1[16], input_sum0 = 0, input_sum1 = 0;
@@ -59,7 +61,7 @@ inline void token_weight2_rows(Matrix m, device const float *x0,
             if (row >= m.rows) continue;
             ulong base = ulong(row) * row_words + segment * 2;
             uint codes0 = packed[base], codes1 = packed[base + 1];
-            uint group = row * row_groups + segment / 4;
+            uint group = row * row_groups + (segment >> seg_shift);
             float scale = weight(m.scales, 0, m.scale_dtype, group);
             float bias = weight(m.biases, 0, m.bias_dtype, group);
             float dot0 = 0, dot1 = 0;

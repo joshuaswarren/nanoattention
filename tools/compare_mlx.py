@@ -54,9 +54,10 @@ def main():
     parser.add_argument("--attention-chunk", type=int, choices=ATTENTION_CHUNKS,
                         help="staged attention chunk; 0 disables splitting; omitted uses native default")
     parser.add_argument("--mlx-attention", action="store_true", help="experimental MLX-layout native attention")
+    parser.add_argument("--fast-decode", action="store_true", help="vectorized g32, single-read GQA8/GQA4 FP32 attention, fused norm, async flush")
     args = parser.parse_args()
-    if args.mlx_attention and (args.resident_workers or args.attention_chunk is not None):
-        parser.error("--mlx-attention conflicts with resident/split attention")
+    if (args.mlx_attention or args.fast_decode) and (args.resident_workers or args.attention_chunk is not None):
+        parser.error("--mlx-attention / --fast-decode conflicts with resident/split attention")
     if args.mlx_prefill_chunk_size is not None and args.prompt_tokens is None:
         parser.error("--mlx-prefill-chunk-size requires --prompt-tokens")
     mlx_chunk_size = args.mlx_prefill_chunk_size or LONG_PREFILL_CHUNK_SIZE
@@ -74,6 +75,8 @@ def main():
         resident_flags += ["--attention-chunk", str(args.attention_chunk)]
     if args.mlx_attention:
         resident_flags += ["--mlx-attention", "1"]
+    if args.fast_decode:
+        resident_flags += ["--fast-decode", "1"]
     import numpy as np
     from transformers import AutoTokenizer
 
@@ -137,7 +140,7 @@ def main():
             "staged_row_tile": args.staged_row_tile,
         },
         "precision_note": ("FP32 activations, accumulation, and checkpoint weights are unchanged; MLX-layout mode changes floating-point reduction association."
-                           if args.mlx_attention else "Execution mode changes scheduling, not the native FP32 math baseline."),
+                           if (args.mlx_attention or args.fast_decode) else "Execution mode changes scheduling, not the native FP32 math baseline."),
         "prompt_tokens": len(tokens),
         "generated_tokens": len(generated),
         "evaluated_positions": len(reference),
@@ -148,8 +151,10 @@ def main():
         "last_native_top1": int(native[-1].argmax()),
         "last_mlx_top1": int(reference[-1].argmax()),
     }
-    if args.mlx_attention:
+    if args.mlx_attention or args.fast_decode:
         report["native_execution"]["attention_implementation"] = MLX_ATTENTION_IMPLEMENTATION
+    if args.fast_decode:
+        report["native_execution"]["fast_decode"] = True
     if args.attention_chunk is not None:
         report["native_execution"]["attention_chunk"] = args.attention_chunk
     if args.prompt_tokens is not None:

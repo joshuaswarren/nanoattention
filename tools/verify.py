@@ -74,12 +74,17 @@ def quantize_matrix(values, bits, group_size, dtype, packed_dtype):
 
 
 def checkpoint(directory, dtype, sharded, biased, *, bits=None, embedding_bits=None,
-               group_size=2, packed_dtype="U8", indexed=True):
+               group_size=2, packed_dtype="U8", indexed=True,
+               hidden=None, head_dim=4, dense=None, moe=None, shared=None):
     # Quantized dimensions make every input row divisible by eight, including
     # expert down projections, so both INT4/U32 and INT8/U32 are representable.
-    hidden, dense, moe, shared = (16, 24, 8, 16) if bits else (8, 12, 6, 10)
+    default_hidden, default_dense, default_moe, default_shared = (16, 24, 8, 16) if bits else (8, 12, 6, 10)
+    hidden = hidden or default_hidden
+    dense = dense or default_dense
+    moe = moe or default_moe
+    shared = shared or default_shared
     cfg = dict(
-        hidden_size=hidden, head_dim=4, num_attention_heads=4, num_key_value_heads=2,
+        hidden_size=hidden, head_dim=head_dim, num_attention_heads=4, num_key_value_heads=2,
         num_hidden_layers=3, intermediate_size=dense, moe_intermediate_size=moe,
         shared_expert_intermediate_size=shared, num_experts=4, num_experts_per_tok=2,
         vocab_size=16, bos_token_id=0, pad_token_id=15, eos_token_id=[15],
@@ -94,6 +99,8 @@ def checkpoint(directory, dtype, sharded, biased, *, bits=None, embedding_bits=N
         cfg["quantization"] = dict(bits=bits, group_size=group_size)
     rng = np.random.default_rng(4701)
     raw = {}
+    q_dim = cfg["num_attention_heads"] * cfg["head_dim"]
+    kv_dim = cfg["num_key_value_heads"] * cfg["head_dim"]
 
     def matrix(name, shape, norm=False):
         raw[name] = (rng.normal(1 if norm else 0, .1 if norm else .2, shape)).astype(np.float32)
@@ -105,7 +112,7 @@ def checkpoint(directory, dtype, sharded, biased, *, bits=None, embedding_bits=N
         p = "model.layers.%d." % layer
         for norm in ("input_layernorm", "post_attention_layernorm"):
             matrix(p + norm + ".weight", (hidden,), True)
-        for proj, shape in (("q", (16, hidden)), ("k", (8, hidden)), ("v", (8, hidden)), ("o", (hidden, 16))):
+        for proj, shape in (("q", (q_dim, hidden)), ("k", (kv_dim, hidden)), ("v", (kv_dim, hidden)), ("o", (hidden, q_dim))):
             matrix(p + "self_attn." + proj + "_proj.weight", shape)
         for norm in ("q", "k"):
             matrix(p + "self_attn." + norm + "_norm.weight", (cfg["head_dim"],), True)
@@ -262,6 +269,8 @@ def cases():
         dict(dtype="BF16", sharded=True, biased=False, bits=4, embedding_bits=8, group_size=4, packed_dtype="U32", indexed=False),
         dict(dtype="BF16", sharded=True, biased=True, bits=8, group_size=4, packed_dtype="U8"),
         dict(dtype="F16", sharded=True, biased=False, bits=4, group_size=2, packed_dtype="U32"),
+        dict(dtype="BF16", sharded=True, biased=False, bits=4, embedding_bits=8, group_size=32, packed_dtype="U8", hidden=64, head_dim=8, dense=96, moe=32, shared=64),
+        dict(dtype="BF16", sharded=True, biased=True, bits=4, embedding_bits=8, group_size=64, packed_dtype="U8", hidden=64, head_dim=16, dense=128, moe=64, shared=64),
     ]
 
 

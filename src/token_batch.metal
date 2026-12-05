@@ -134,15 +134,15 @@ inline void token_batch_matvec_rows(Matrix m, device const float *x, device floa
 }
 
 // p.m=count, p.n=row tile, p.bits=0 attention->projection or 1 norm->logits.
-// INT4/g64 ONLY. Dense router must retain its dedicated dispatch/reduction.
+// INT4/g32 and INT4/g64 ONLY. Dense router must retain its dedicated dispatch/reduction.
 kernel void token_batch_matvec(device const Matrix &m [[buffer(0)]],
                                device const TokenScratch *tokens [[buffer(1)]],
                                constant P &p [[buffer(8)]],
                                uint i [[thread_position_in_grid]],
                                uint lane [[thread_index_in_simdgroup]]) {
     if (!token_batch_count(p.m) || !token_batch_tile(p.n) || p.bits > 1) return;
-    if (m.reserved != 1 || m.bits != 4 || m.group_size != 64 ||
-        m.cols == 0 || m.cols % 64 || !m.w || !m.scales || !m.biases) return;
+    if (m.reserved != 1 || m.bits != 4 || !fast_int4_group(m.group_size) ||
+        m.cols == 0 || m.cols % m.group_size != 0 || !m.w || !m.scales || !m.biases) return;
     ulong tiles = token_batch_tiles(m.rows, p.n);
     if (!token_batch_geometry(tiles)) return;
     ulong simd = i / 32;

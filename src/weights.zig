@@ -4,6 +4,10 @@ pub const st = @import("safetensors.zig");
 // Keep Flint's relative weights and Metal imports in the same Zig module as nano's.
 pub const flint_cli = @import("flint_cli.zig");
 
+pub fn fastInt4GroupSize(group_size: u32) bool {
+    return group_size == 32 or group_size == 64;
+}
+
 pub const Quant = struct {
     scales: metal.Buffer,
     biases: metal.Buffer,
@@ -45,7 +49,7 @@ pub const Weight = struct {
             m.group_size = q.group_size;
             m.scale_dtype = q.scale_dtype;
             m.bias_dtype = q.bias_dtype;
-            m.reserved = @intFromBool(q.bits == 4 and q.group_size == 64 and m.cols % 64 == 0 and m.weight % 4 == 0);
+            m.reserved = @intFromBool(q.bits == 4 and fastInt4GroupSize(q.group_size) and m.cols != 0 and m.cols % q.group_size == 0 and m.weight % 4 == 0);
         }
         return m;
     }

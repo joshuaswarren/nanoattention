@@ -44,6 +44,16 @@ const Input = struct {
     emit_predictions: bool = false,
     reuse_prefill: bool = false,
     mlx_attention: bool = false,
+    fast_decode: bool = false,
+    fast_gqa_heads: u32 = 0,
+    fast_sliding_blocks: u32 = 0,
+    fast_global_blocks: u32 = 0,
+    fast_flush_mode: u32 = 0,
+    head_row_tile: u32 = 0,
+    qkv_row_tile: u32 = 0,
+    gate_row_tile: u32 = 0,
+    down_row_tile: u32 = 0,
+    projection_row_tile: u32 = 0,
     kv_bf16: bool = false,
     bf16_blocks: u32 = 0,
     attention_chunk: ?u32 = null,
@@ -119,8 +129,9 @@ pub fn main(init: std.process.Init) !void {
     if (input.staged_row_tile != 1 and input.staged_row_tile != 2 and input.staged_row_tile != 4 and input.staged_row_tile != 8) return error.InvalidStagedRowTile;
     if (input.resident_workers != 0 and input.staged_row_tile != 1) return error.StagedTuningRequiresStaged;
     if (input.resident_workers == 0 and input.resident_row_tile != 1) return error.ResidentTuningRequiresResident;
-    if (input.mlx_attention and (input.resident_workers != 0 or input.attention_chunk != null or input.attention_candidates != null)) return error.ConflictingAttentionMode;
-    if (input.kv_bf16 and !input.mlx_attention) return error.InvalidBf16KvBenchmark;
+    const matched_math = input.mlx_attention or input.fast_decode;
+    if (matched_math and (input.resident_workers != 0 or input.attention_chunk != null or input.attention_candidates != null)) return error.ConflictingAttentionMode;
+    if (input.kv_bf16 and (!matched_math or input.fast_decode)) return error.InvalidBf16KvBenchmark;
     if (input.bf16_blocks != 0 and (!input.kv_bf16 or (input.bf16_blocks != 128 and input.bf16_blocks != 512 and input.bf16_blocks != 1024))) return error.InvalidBf16Blocks;
     const single = [_]u32{input.attention_chunk orelse 0};
     const candidates = input.attention_candidates orelse &single;
@@ -153,7 +164,7 @@ pub fn main(init: std.process.Init) !void {
     const required = try std.math.add(usize, input.prompt.len, input.decode.len);
     const context = std.math.cast(u32, @max(1, required)) orelse return error.ContextExhausted;
 
-    const ctx = try metal.Context.initMatched(input.mlx_attention);
+    const ctx = try metal.Context.initMatched(matched_math);
     defer ctx.deinit();
     if (input.prepare_replay) try ctx.prepareReplay();
     var model = try Model.initWithKv(init.gpa, ctx, input.checkpoint, context, input.kv_bf16);
@@ -166,7 +177,17 @@ pub fn main(init: std.process.Init) !void {
         try model.setStagedRowTile(input.staged_row_tile);
         try model.setAttentionChunk(candidates[0]);
     }
-    if (input.mlx_attention) try model.enableMlxAttention();
+    if (input.fast_decode) try model.enableFastDecode() else if (input.mlx_attention) try model.enableMlxAttention();
+    if (input.fast_gqa_heads != 0 and input.fast_gqa_heads != 2 and input.fast_gqa_heads != 4 and input.fast_gqa_heads != 8) return error.UnsupportedAttentionShape;
+    if (input.fast_gqa_heads != 0) model.fast_gqa_heads = input.fast_gqa_heads;
+    if (input.fast_sliding_blocks != 0) model.fast_sliding_blocks = input.fast_sliding_blocks;
+    if (input.fast_global_blocks != 0) model.fast_global_blocks = input.fast_global_blocks;
+    model.fast_flush_mode = input.fast_flush_mode;
+    if (input.head_row_tile != 0) model.head_row_tile = input.head_row_tile;
+    if (input.qkv_row_tile != 0) model.qkv_row_tile = input.qkv_row_tile;
+    if (input.gate_row_tile != 0) model.gate_row_tile = input.gate_row_tile;
+    if (input.down_row_tile != 0) model.down_row_tile = input.down_row_tile;
+    if (input.projection_row_tile != 0) model.projection_row_tile = input.projection_row_tile;
     // Sweeps keep the seed prefix on the reference policy; candidates change
     // decode only, and every candidate sees the identical genuine KV snapshot.
     if (input.decode_candidates != null) model.gqa_reuse = 1;
@@ -221,6 +242,7 @@ pub fn main(init: std.process.Init) !void {
                 .{ repeat, if (input.reuse_prefill) seed_prefill_seconds else prefilled - start, finished - prefilled, checksum, model.last_execution.submissions, model.last_execution.dispatches, if (input.reuse_prefill) seed_prefill_gpu_seconds else gpu_prefilled - gpu_start, gpu_finished - gpu_prefilled, input.resident_row_tile, model.staged_row_tile, input.reuse_prefill, if (input.reuse_prefill) @as(u32, 1) else input.repeats, chunk },
             ));
             if (model.mlx_attention) try output(",\"attention_implementation\":\"mlx_layout_adaptive_stripes\"");
+            if (model.fast_decode) try output(",\"fast_decode\":true");
             try output(if (model.kv_bf16) ",\"kv_storage\":\"bf16_global_fp32_sliding\"" else ",\"kv_storage\":\"fp32\"");
             try output(try std.fmt.bufPrint(&buffer, ",\"kv_allocated_bytes\":{d},\"bf16_blocks\":{d}", .{ kv_allocated_bytes, input.bf16_blocks }));
             if (input.emit_predictions) {

@@ -22,6 +22,7 @@ const Knobs = @import("knobs.zig").Knobs;
 const metal = @import("weights").metal;
 
 const preset = @embedFile("presets/exact.json");
+const qwen4_preset = @embedFile("presets/qwen4.json");
 
 /// One turn of a conversation: `.system`, `.user` or `.assistant`, and its text.
 pub const Message = chat.Message;
@@ -75,10 +76,12 @@ pub const Model = struct {
         const model_type = try exec.modelType(a, config);
         m.template = frontend.chatTemplate(model_type) orelse return error.NoChatTemplate;
 
-        var knobs = try Knobs.parseJson(a, preset);
+        const is_qwen4 = std.mem.eql(u8, model_type, "qwen4_moe") or std.mem.eql(u8, model_type, "qwen4_moe_text");
+        var knobs = try Knobs.parseJson(a, if (is_qwen4) qwen4_preset else preset);
         knobs.batch = options.batch;
         knobs.scratch_reuse = true;
         knobs.d2_gate = options.gate;
+        if (!options.gate) knobs.d2_spin = false;
         try knobs.validate();
         m.loaded = try loader.load(gpa, a, directory, knobs, options.context, .{});
         errdefer {

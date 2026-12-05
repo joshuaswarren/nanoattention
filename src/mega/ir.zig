@@ -97,8 +97,8 @@ pub const RowTransform = union(enum) {
 pub const Op = union(enum) {
     /// out[r] = table[tokens[r]] (dense or affine-quantized table).
     embed: struct { table: WeightId, tokens: View, out: View, round: Round = .none },
-    /// RMSNorm over consecutive groups of `group` words: whole vector or per head.
-    rmsnorm: struct { x: View, weight: ?WeightId, out: View, group: u32, eps: f32, round_normalized: Round = .none },
+    /// RMSNorm over consecutive groups of `group` words: whole vector, per head, or per group.
+    rmsnorm: struct { x: View, weight: ?WeightId, out: View, group: u32, eps: f32, round_normalized: Round = .none, per_group_weight: bool = false },
     /// out[r] = W x[r]; W is [out.width, x.width], dense or affine-quantized.
     linear: struct { w: WeightId, x: View, out: View, input_bf16: bool = false },
     /// out = act_a(a) (+|*|-) act_b(b[i / b_every]).
@@ -170,6 +170,78 @@ pub const Op = union(enum) {
     /// When `adaptive` is true, computes w = omega * (1 - (p1 - p2)) from the top-2 softmax
     /// probabilities of `strong` over the row; otherwise uses fixed weight `omega`.
     loopcd_contrast: struct { strong: View, weak: View, out: View, omega: f32, adaptive: bool = false, round: Round = .none },
+    /// Tile single-stream `[T, H]` into `streams` contiguous copies `[T, streams * H]`.
+    hyper_init: struct { x: View, out: View, streams: u32 },
+    /// Activate hyper-connection low-rank + inject projection (`out` has width `low_width` or `low_width + streams`):
+    /// `out[:low_width] = silu(down[:low_width] / streams)`, `out[low_width..] = 2 * sigmoid(down[low_width..] / streams)`.
+    hyper_low_gate: struct { down: View, out: View, low_width: u32, streams: u32 },
+    /// Weighted stream mean: `out = mean_s(normed[s] * sigmoid(gate[s]))`.
+    hyper_mix: struct { normed: View, gate: View, out: View, streams: u32 },
+    /// In-place hyper-connection injection: `streams[s] += branch * inject[s]`.
+    hyper_combine: struct { streams: View, branch: View, inject: View },
+    /// Qwen4 PLE splitmix64 n-gram hashing (`out` holds u32 table row indices per head).
+    ple_hash: struct {
+        tokens: View,
+        history: StateId,
+        multipliers: []const u64,
+        head_vocabs: []const u32,
+        heads_per_ngram: u32,
+        ngram_size: u32,
+        eos_token: u32,
+        out: View,
+    },
+    /// Qwen4 multi-head affine-quantized PLE embedding lookup from `indices`.
+    ple_gather: struct {
+        indices: View,
+        tables: []const WeightId,
+        head_vocabs: []const u32,
+        out: View,
+    },
+    /// Qwen4 PLE key/query gating + dilated depthwise causal conv1d added in-place into `streams`.
+    ple_gate_conv: struct {
+        key: View,
+        value: View,
+        streams: View,
+        norm_key: WeightId,
+        norm_query: WeightId,
+        norm_conv: WeightId,
+        conv_weight: WeightId,
+        conv_ring: StateId,
+        stream_count: u32,
+        taps: u32,
+        dilation: u32,
+        eps: f32,
+    },
+    /// FP32 top-k routing with softmax renormalization over the selected top-k scores.
+    route_topk_softmax: struct { logits: View, out: View, experts: u32, top_k: u32 },
+    /// 3D MLX affine-quantized MoE SwiGLU gate+up projections (`switch_mlp`).
+    mlx_expert_gate_up: struct { x: View, routes: View, gate_w: WeightId, up_w: WeightId, out: View, experts: u32, top_k: u32 },
+    /// 3D MLX affine-quantized MoE down projection + weighted sum over top-k routes.
+    mlx_expert_down: struct { x: View, routes: View, down_w: WeightId, out: View, experts: u32, top_k: u32 },
+    /// Qwen Sparse Attention (q/k norm + RoPE + KV cache + 4-token block indexer + top-k block GQA + sigmoid output gate).
+    qsa_attention: struct {
+        in: View,
+        k_cache: StateId,
+        v_cache: StateId,
+        idx_raw_k: StateId,
+        idx_block_k: StateId,
+        q_norm: WeightId,
+        k_norm: WeightId,
+        idx_q_norm: WeightId,
+        idx_k_norm: WeightId,
+        freqs: TableId,
+        out: View,
+        heads: u32,
+        kv_heads: u32,
+        dim: u32,
+        rot: u32,
+        idx_heads: u32,
+        idx_dim: u32,
+        compress_ratio: u32,
+        budget: u32,
+        eps: f32,
+        scale: f32,
+    },
 
     pub fn name(self: Op) []const u8 {
         return @tagName(std.meta.activeTag(self));
@@ -268,7 +340,8 @@ pub const Program = struct {
                 if (n.x.width != n.out.width or n.group == 0 or n.x.width % n.group != 0) return error.ShapeMismatch;
                 if (n.weight) |id| {
                     const w = try self.weight(id);
-                    if (w.shape.len != 1 or w.shape[0] != n.group) return error.ShapeMismatch;
+                    const expect_w = if (n.per_group_weight) n.x.width else n.group;
+                    if (w.shape.len != 1 or w.shape[0] != expect_w) return error.ShapeMismatch;
                 }
                 if (!(n.eps > 0)) return error.InvalidEpsilon;
             },
@@ -488,6 +561,117 @@ pub const Program = struct {
                 const bad_strong = l.out.state == l.strong.state and l.out.col != l.strong.col;
                 const bad_weak = l.out.state == l.weak.state and l.out.col != l.weak.col;
                 if (bad_strong or bad_weak) return error.LoopCdContrastAliasing;
+            },
+            .hyper_init => |h| {
+                try self.checkView(h.x, .scratch);
+                try self.checkView(h.out, .scratch);
+                if (h.streams == 0 or h.out.width != @as(u64, h.x.width) * h.streams or h.x.state == h.out.state) return error.ShapeMismatch;
+            },
+            .hyper_low_gate => |h| {
+                try self.checkView(h.down, .scratch);
+                try self.checkView(h.out, .scratch);
+                if (h.streams == 0 or h.low_width == 0 or h.down.width != h.out.width) return error.ShapeMismatch;
+                if (h.out.width != h.low_width and h.out.width != h.low_width + h.streams) return error.ShapeMismatch;
+                if (h.down.state == h.out.state and h.down.col != h.out.col) return error.ActivationAliasing;
+            },
+            .hyper_mix => |h| {
+                try self.checkView(h.normed, .scratch);
+                try self.checkView(h.gate, .scratch);
+                try self.checkView(h.out, .scratch);
+                if (h.streams == 0 or h.normed.width != h.gate.width or h.normed.width != @as(u64, h.out.width) * h.streams) return error.ShapeMismatch;
+                if (h.out.state == h.normed.state or h.out.state == h.gate.state) return error.ActivationAliasing;
+            },
+            .hyper_combine => |h| {
+                try self.checkView(h.streams, .scratch);
+                try self.checkView(h.branch, .scratch);
+                try self.checkView(h.inject, .scratch);
+                if (h.inject.width == 0 or h.streams.width != @as(u64, h.branch.width) * h.inject.width) return error.ShapeMismatch;
+                if (h.streams.state == h.branch.state or h.streams.state == h.inject.state) return error.ActivationAliasing;
+            },
+            .ple_hash => |p| {
+                try self.checkView(p.tokens, .tokens);
+                try self.checkView(p.out, .scratch);
+                const hist = try self.checkCache(p.history);
+                if (hist.kind != .sequence or hist.width != 1) return error.InvalidCacheKind;
+                if (p.ngram_size < 2 or p.heads_per_ngram == 0) return error.ShapeMismatch;
+                const expected_heads = (p.ngram_size - 1) * p.heads_per_ngram;
+                if (p.head_vocabs.len != expected_heads or p.multipliers.len != p.ngram_size or p.out.width != expected_heads) return error.ShapeMismatch;
+            },
+            .ple_gather => |p| {
+                try self.checkView(p.indices, .scratch);
+                try self.checkView(p.out, .scratch);
+                const expected_heads = p.indices.width;
+                if (expected_heads == 0 or p.tables.len != expected_heads or p.head_vocabs.len != expected_heads) return error.ShapeMismatch;
+                if (p.out.width % expected_heads != 0 or p.indices.state == p.out.state) return error.ShapeMismatch;
+                const hdim = p.out.width / expected_heads;
+                for (p.tables, p.head_vocabs) |tid, hv| {
+                    const tw = try self.weight(tid);
+                    if (tw.shape.len != 2 or tw.shape[0] != hv or tw.shape[1] != hdim) return error.ShapeMismatch;
+                }
+            },
+            .ple_gate_conv => |p| {
+                try self.checkView(p.key, .scratch);
+                try self.checkView(p.value, .scratch);
+                try self.checkView(p.streams, .scratch);
+                if (p.stream_count == 0 or p.taps == 0 or p.dilation == 0 or p.streams.width != @as(u64, p.value.width) * p.stream_count or p.key.width != p.streams.width or !(p.eps > 0)) return error.ShapeMismatch;
+                if (p.streams.state == p.key.state or p.streams.state == p.value.state) return error.ActivationAliasing;
+                const ring = try self.checkCache(p.conv_ring);
+                if (ring.kind != .ring or ring.width != p.streams.width or ring.horizon < (p.taps - 1) * p.dilation) return error.RingTooShort;
+                for ([_]WeightId{ p.norm_key, p.norm_query, p.norm_conv }) |wid| {
+                    const nw = try self.weight(wid);
+                    if (nw.shape.len != 1 or nw.shape[0] != p.streams.width) return error.ShapeMismatch;
+                }
+                const cw = try self.weight(p.conv_weight);
+                if (cw.shape.len < 2 or cw.shape[0] != p.streams.width or cw.shape[1] != p.taps) return error.ShapeMismatch;
+                if (cw.shape.len == 3 and cw.shape[2] != 1) return error.ShapeMismatch;
+            },
+            .route_topk_softmax => |r| {
+                try self.checkView(r.logits, .scratch);
+                try self.checkView(r.out, .scratch);
+                if (r.experts == 0 or r.experts > 512 or r.top_k == 0 or r.top_k > 32 or r.top_k > r.experts or
+                    r.logits.width != r.experts or r.out.width != 2 * r.top_k) return error.ShapeMismatch;
+                if (r.logits.state == r.out.state) return error.RouterAliasing;
+            },
+            .mlx_expert_gate_up => |e| {
+                try self.checkExpertViews(e.x, e.routes, e.out, e.experts, e.top_k);
+                if (e.out.width % e.top_k != 0) return error.ShapeMismatch;
+                const inter = e.out.width / e.top_k;
+                const gw = try self.weight(e.gate_w);
+                const uw = try self.weight(e.up_w);
+                const exp_shape = [_]usize{ e.experts, inter, e.x.width };
+                if (!std.mem.eql(usize, gw.shape, &exp_shape) or !std.mem.eql(usize, uw.shape, &exp_shape)) return error.ShapeMismatch;
+            },
+            .mlx_expert_down => |e| {
+                try self.checkExpertViews(e.x, e.routes, e.out, e.experts, e.top_k);
+                if (e.x.width % e.top_k != 0) return error.ShapeMismatch;
+                const inter = e.x.width / e.top_k;
+                const dw = try self.weight(e.down_w);
+                if (!std.mem.eql(usize, dw.shape, &.{ e.experts, e.out.width, inter })) return error.ShapeMismatch;
+            },
+            .qsa_attention => |a| {
+                try self.checkView(a.in, .scratch);
+                try self.checkView(a.out, .scratch);
+                if (a.kv_heads == 0 or a.heads % a.kv_heads != 0 or a.dim == 0 or a.dim > 256 or a.rot == 0 or a.rot > a.dim or a.rot % 2 != 0) return error.ShapeMismatch;
+                if (a.idx_heads == 0 or a.idx_dim == 0 or a.rot > a.idx_dim or a.compress_ratio == 0 or a.budget == 0 or a.budget % a.compress_ratio != 0) return error.ShapeMismatch;
+                if (a.freqs >= self.tables.len or self.tables[a.freqs].len != a.rot / 2) return error.ShapeMismatch;
+                const q_dim = a.heads * a.dim;
+                const kv_dim = a.kv_heads * a.dim;
+                const idx_dim_total = (a.idx_heads + 1) * a.idx_dim;
+                if (a.in.width != 2 * q_dim + 2 * kv_dim + idx_dim_total or a.out.width != q_dim) return error.ShapeMismatch;
+                if (a.in.state == a.out.state) return error.AttentionAliasing;
+                if (!(a.eps > 0) or !(a.scale > 0)) return error.ShapeMismatch;
+                const kc = try self.checkCache(a.k_cache);
+                const vc = try self.checkCache(a.v_cache);
+                const rk = try self.checkCache(a.idx_raw_k);
+                const bk = try self.checkCache(a.idx_block_k);
+                if (kc.kind != .sequence or vc.kind != .sequence or rk.kind != .sequence or bk.kind != .sequence) return error.InvalidCacheKind;
+                if (kc.width != kv_dim or vc.width != kv_dim or rk.width != a.idx_dim or bk.width != a.idx_dim) return error.ShapeMismatch;
+                const qn = try self.weight(a.q_norm);
+                const kn = try self.weight(a.k_norm);
+                const iqn = try self.weight(a.idx_q_norm);
+                const ikn = try self.weight(a.idx_k_norm);
+                if (qn.shape.len != 1 or qn.shape[0] != a.dim or kn.shape.len != 1 or kn.shape[0] != a.dim) return error.ShapeMismatch;
+                if (iqn.shape.len != 1 or iqn.shape[0] != a.idx_dim or ikn.shape.len != 1 or ikn.shape[0] != a.idx_dim) return error.ShapeMismatch;
             },
         }
     }

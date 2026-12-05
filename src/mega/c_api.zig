@@ -22,6 +22,7 @@ const lfm_ios_preset = @embedFile("presets/lfm-ios.json");
 const exact_preset = @embedFile("presets/exact.json");
 const mlx_preset = @embedFile("presets/mlx-prefill.json");
 const inkling_preset = @embedFile("presets/inkling.json");
+const qwen4_preset = @embedFile("presets/qwen4.json");
 
 threadlocal var last_error_buf: [2048]u8 = @splat(0);
 
@@ -93,7 +94,10 @@ fn selectKnobs(a: std.mem.Allocator, dir: []const u8, config: ?*const NanoConfig
         if (std.fs.path.join(a, &.{ dir, "config.json" })) |cfg_path| {
             if (loader.readFile(a, cfg_path)) |cfg_bytes| {
                 if (exec.modelType(a, cfg_bytes)) |mt| {
-                    if (std.mem.eql(u8, mt, "inkling2_loop")) preset_name = "inkling";
+                    if (std.mem.eql(u8, mt, "inkling2_loop"))
+                        preset_name = "inkling"
+                    else if (std.mem.eql(u8, mt, "qwen4_moe") or std.mem.eql(u8, mt, "qwen4_moe_text"))
+                        preset_name = "qwen4";
                 } else |_| {}
             } else |_| {}
         } else |_| {}
@@ -106,6 +110,8 @@ fn selectKnobs(a: std.mem.Allocator, dir: []const u8, config: ?*const NanoConfig
         mlx_preset
     else if (std.mem.eql(u8, preset_name, "inkling"))
         inkling_preset
+    else if (std.mem.eql(u8, preset_name, "qwen4"))
+        qwen4_preset
     else if (preset_name.len > 0 and preset_name[0] == '{')
         preset_name
     else {

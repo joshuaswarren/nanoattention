@@ -82,7 +82,7 @@ fn prepare(ctx: metal.Context, raw: metal.Buffer, cols: u32, vectors: u32) !meta
 test "prepared input caches exactly the scalar quartet order and scaled bits" {
     const ctx = try metal.Context.initMatched(true);
     defer ctx.deinit();
-    for ([_]u32{ 64, 512, 1024, 2048, 1088 }) |cols| {
+    for ([_]u32{ 32, 64, 512, 1024, 2048, 1088 }) |cols| {
         const raw = try ctx.alloc(3 * cols);
         defer raw.deinit();
         fillRaw(raw);
@@ -98,19 +98,22 @@ test "prepared input caches exactly the scalar quartet order and scaled bits" {
     }
 }
 
-test "prepared INT4 g64 matvec QKV gate-up and down require exact native bits" {
+test "prepared INT4 g32 and g64 matvec QKV gate-up and down require exact native bits" {
     const ctx = try metal.Context.initMatched(true);
     defer ctx.deinit();
-    for ([_]u32{ 512, 1024, 2048, 64, 1088 }) |cols| {
-        for ([_]Affine{ .{ .scale = 0, .bias = 0 }, .{ .scale = 1, .bias = 1 }, .{ .scale = 2, .bias = 2 }, .{ .scale = 2, .bias = 0 }, .{ .scale = 1, .bias = 2 } }) |affine| {
-            var fixture = try Fixture.init(ctx, cols, affine);
-            defer fixture.deinit();
-            const prepared = try prepare(ctx, fixture.x, cols, 1);
-            defer prepared.deinit();
-            for ([_]u32{ 3, 4 }) |storage_dtype| {
-                for (&fixture.matrices) |*matrix| matrix.dtype = storage_dtype;
-                try checkMatvecQkv(ctx, fixture, prepared);
-                try checkRoutes(ctx, fixture, prepared);
+    for ([_]u32{ 64, 32 }) |group_size| {
+        const widths = if (group_size == 32) [_]u32{ 512, 1024, 2048, 32, 1088 } else [_]u32{ 512, 1024, 2048, 64, 1088 };
+        for (widths) |cols| {
+            for ([_]Affine{ .{ .scale = 0, .bias = 0 }, .{ .scale = 1, .bias = 1 }, .{ .scale = 2, .bias = 2 }, .{ .scale = 2, .bias = 0 }, .{ .scale = 1, .bias = 2 } }) |affine| {
+                var fixture = try Fixture.init(ctx, cols, group_size, affine);
+                defer fixture.deinit();
+                const prepared = try prepare(ctx, fixture.x, cols, 1);
+                defer prepared.deinit();
+                for ([_]u32{ 3, 4 }) |storage_dtype| {
+                    for (&fixture.matrices) |*matrix| matrix.dtype = storage_dtype;
+                    try checkMatvecQkv(ctx, fixture, prepared);
+                    try checkRoutes(ctx, fixture, prepared);
+                }
             }
         }
     }
@@ -132,6 +135,7 @@ fn writeFloat(buffer: metal.Buffer, index: usize, dtype: u32, value: f32) void {
 }
 const Fixture = struct {
     cols: u32,
+    group_size: u32,
     affine: Affine,
     quantized: metal.Buffer,
     scales: metal.Buffer,
@@ -139,9 +143,9 @@ const Fixture = struct {
     x: metal.Buffer,
     matrices: [3]metal.Matrix,
 
-    fn init(ctx: metal.Context, cols: u32, affine: Affine) !Fixture {
+    fn init(ctx: metal.Context, cols: u32, group_size: u32, affine: Affine) !Fixture {
         const elements: usize = rows * cols;
-        const groups = elements / 64;
+        const groups = elements / group_size;
         const quantized = try ctx.alloc(1 + 3 * elements / 8);
         errdefer quantized.deinit();
         const scales = try ctx.alloc(1 + 3 * groups);
@@ -176,13 +180,13 @@ const Fixture = struct {
                 .cols = cols,
                 .dtype = 3,
                 .bits = 4,
-                .group_size = 64,
+                .group_size = group_size,
                 .scale_dtype = affine.scale,
                 .bias_dtype = affine.bias,
                 .reserved = 1,
             };
         }
-        return .{ .cols = cols, .affine = affine, .quantized = quantized, .scales = scales, .biases = biases, .x = x, .matrices = matrices };
+        return .{ .cols = cols, .group_size = group_size, .affine = affine, .quantized = quantized, .scales = scales, .biases = biases, .x = x, .matrices = matrices };
     }
     fn deinit(self: Fixture) void {
         self.x.deinit();
@@ -196,7 +200,7 @@ const Fixture = struct {
         try ctx.resident(self.biases);
     }
     fn matvecParams(self: Fixture) metal.Params {
-        return .{ .offset = 4, .scale_offset = 4, .bias_offset = 8, .n = self.cols, .m = rows, .k = 64, .bits = 4, .dtype = self.matrices[0].dtype, .scale_dtype = self.affine.scale, .bias_dtype = self.affine.bias };
+        return .{ .offset = 4, .scale_offset = 4, .bias_offset = 8, .n = self.cols, .m = rows, .k = self.group_size, .bits = 4, .dtype = self.matrices[0].dtype, .scale_dtype = self.affine.scale, .bias_dtype = self.affine.bias };
     }
 };
 
@@ -253,8 +257,8 @@ fn checkRoutes(ctx: metal.Context, fixture: Fixture, prepared_x: metal.Buffer) !
     // Down widths need not equal one another or the raw activation stride.
     // The underlying allocation is large enough for each smaller descriptor;
     // native/prepared see the same packed rows and affine groups.
-    experts.structs(metal.MLP)[1].down.cols = if (fixture.cols > 64) fixture.cols - 64 else 64;
-    experts.structs(metal.MLP)[2].down.cols = @max(64, (fixture.cols / 128) * 64);
+    experts.structs(metal.MLP)[1].down.cols = if (fixture.cols > fixture.group_size) fixture.cols - fixture.group_size else fixture.group_size;
+    experts.structs(metal.MLP)[2].down.cols = @max(fixture.group_size, (fixture.cols / (fixture.group_size * 2)) * fixture.group_size);
     const down_stride = fixture.cols + 64;
     const ids = try ctx.alloc(2);
     defer ids.deinit();
@@ -323,7 +327,7 @@ fn invalidate(matrix: *metal.Matrix, reason: Invalid) void {
     switch (reason) {
         .unreserved => matrix.reserved = 0,
         .bits => matrix.bits = 8,
-        .group => matrix.group_size = 32,
+        .group => matrix.group_size = 16,
         .dtype => matrix.dtype = 2,
         .columns => matrix.cols = 63,
         .empty => matrix.cols = 0,
@@ -339,7 +343,7 @@ fn invalidate(matrix: *metal.Matrix, reason: Invalid) void {
 test "prepared entrypoints reject unsupported descriptors without touching outputs" {
     const ctx = try metal.Context.initMatched(true);
     defer ctx.deinit();
-    const fixture = try Fixture.init(ctx, 512, .{ .scale = 2, .bias = 2 });
+    const fixture = try Fixture.init(ctx, 512, 64, .{ .scale = 2, .bias = 2 });
     defer fixture.deinit();
     const prepared = try prepare(ctx, fixture.x, fixture.cols, 1);
     defer prepared.deinit();
@@ -384,7 +388,7 @@ test "prepared entrypoints reject unsupported descriptors without touching outpu
             switch (reason) {
                 0 => p.n = 63,
                 1 => p.n = 0,
-                2 => p.k = 32,
+                2 => p.k = 16,
                 3 => p.bits = 8,
                 4 => p.dtype = 2,
                 5 => p.scale_dtype = 3,
@@ -395,8 +399,17 @@ test "prepared entrypoints reject unsupported descriptors without touching outpu
             try ctx.finish();
             try expectPoison(output);
         }
+        // Mismatched group sizes in gate_up_prepared must also reject uniformly.
+        experts.structs(metal.MLP)[0] = .{ .gate = fixture.matrices[0], .up = fixture.matrices[1], .down = fixture.matrices[2] };
+        experts.structs(metal.MLP)[0].up.group_size = 32;
+        experts.structs(metal.MLP)[0].up.weight = 0;
+        experts.structs(metal.MLP)[0].up.scales = 0;
+        experts.structs(metal.MLP)[0].up.biases = 0;
+        try ctx.dispatch(kernels.gate_up_prepared[ti], &.{ experts, prepared, ids, output }, .{ .n = 0, .m = 0, .k = rows }, threads, 32);
+        try ctx.finish();
+        try expectPoison(output);
     }
-    for ([_]metal.Params{ .{ .n = 0, .m = 1 }, .{ .n = 63, .m = 1 }, .{ .n = 512, .m = 0 } }) |p| {
+    for ([_]metal.Params{ .{ .n = 0, .m = 1 }, .{ .n = 31, .m = 1 }, .{ .n = 63, .m = 1 }, .{ .n = 512, .m = 0 } }) |p| {
         try ctx.dispatch("prepare_quant_input", &.{ fixture.x, output }, p, 32, 32);
         try ctx.finish();
         try expectPoison(output);

@@ -155,12 +155,14 @@ def validate_rows(rows, engine, repeats, resident_workers=0):
 
 def native_runs(binary, checkpoint, prompt, decode, repeats, resident_workers=0,
                 resident_row_tile=1, emit_predictions=False, staged_row_tile=1,
-                reuse_prefill=False, attention_chunk=None, mlx_attention=False):
+                reuse_prefill=False, attention_chunk=None, mlx_attention=False,
+                fast_decode=False):
     if resident_row_tile not in (1, 2, 4, 8) or (resident_row_tile != 1 and not resident_workers):
         raise ValueError("resident row tile must be 1/2/4/8; nondefault tiles require resident workers")
     if staged_row_tile not in (1, 2, 4, 8) or (staged_row_tile != 1 and resident_workers):
         raise ValueError("staged row tile must be 1/2/4/8; nondefault tiles require staged execution")
-    if mlx_attention and (resident_workers or attention_chunk is not None):
+    matched_attention = mlx_attention or fast_decode
+    if matched_attention and (resident_workers or attention_chunk is not None):
         raise ValueError("mlx attention conflicts with resident/split attention")
     if attention_chunk is not None:
         if type(attention_chunk) is not int or attention_chunk not in ATTENTION_CHUNKS:
@@ -176,6 +178,7 @@ def native_runs(binary, checkpoint, prompt, decode, repeats, resident_workers=0,
             "staged_row_tile": staged_row_tile,
             **({"reuse_prefill": True} if reuse_prefill else {}),
             **({"mlx_attention": True} if mlx_attention else {}),
+            **({"fast_decode": True} if fast_decode else {}),
             **({"attention_chunk": attention_chunk} if attention_chunk is not None else {}),
         }), encoding="utf-8")
         # Inherit stderr for native diagnostics, keeping stdout machine-readable.
@@ -187,7 +190,7 @@ def native_runs(binary, checkpoint, prompt, decode, repeats, resident_workers=0,
         )
     rows = [json.loads(line) for line in result.stdout.splitlines() if line.strip()]
     validate_rows(rows, "zig_fp32", repeats, resident_workers)
-    if mlx_attention:
+    if matched_attention:
         validate_mlx_attention(rows)
     if reuse_prefill:
         validate_reused_prefill(rows)
@@ -275,8 +278,10 @@ def mlx_runs(checkpoint, prompt, decode, repeats, prefill_chunk_size=None):
 
 
 def summarize(rows, prompt, decode, repeats, resident_workers=0, resident_row_tile=1,
-              staged_row_tile=1, prompt_tokens=None, reuse_prefill=False, mlx_attention=False):
-    if mlx_attention and resident_workers:
+              staged_row_tile=1, prompt_tokens=None, reuse_prefill=False, mlx_attention=False,
+              fast_decode=False):
+    matched_attention = mlx_attention or fast_decode
+    if matched_attention and resident_workers:
         raise ValueError("mlx attention conflicts with resident attention")
     report = {
         "native_execution": {
@@ -309,13 +314,15 @@ def summarize(rows, prompt, decode, repeats, resident_workers=0, resident_row_ti
         "engines": {},
         "ratios": {},
     }
-    if mlx_attention:
+    if matched_attention:
         report["precision_note"] = (
             "FP32 activations, accumulation, and checkpoint weights are unchanged; "
             "MLX-layout mode changes floating-point reduction association. "
             "Checksums are diagnostics, not proof of logit or token-by-token parity."
         )
         report["native_execution"]["attention_implementation"] = MLX_ATTENTION_IMPLEMENTATION
+    if fast_decode:
+        report["native_execution"]["fast_decode"] = True
     if prompt_tokens is not None:
         if prompt_tokens != len(prompt):
             raise ValueError("requested prompt length does not match actual input")
@@ -349,7 +356,7 @@ def summarize(rows, prompt, decode, repeats, resident_workers=0, resident_row_ti
     for engine in ENGINES:
         selected = [row for row in rows if row["engine"] == engine]
         validate_rows(selected, engine, repeats, resident_workers)
-        if engine == "zig_fp32" and mlx_attention:
+        if engine == "zig_fp32" and matched_attention:
             validate_mlx_attention(selected)
         if engine == "zig_fp32" and reuse_prefill:
             validate_reused_prefill(selected)
@@ -365,8 +372,10 @@ def summarize(rows, prompt, decode, repeats, resident_workers=0, resident_row_ti
             "checksums": [row["checksum"] for row in selected],
         }
         if engine == "zig_fp32":
-            if mlx_attention:
+            if matched_attention:
                 report["engines"][engine]["attention_implementation"] = MLX_ATTENTION_IMPLEMENTATION
+            if fast_decode:
+                report["engines"][engine]["fast_decode"] = True
             chunks = [row["attention_chunk"] for row in selected if "attention_chunk" in row]
             if chunks:
                 if (len(chunks) != len(selected) or any(type(c) is not int or c not in ATTENTION_CHUNKS for c in chunks)
@@ -414,9 +423,10 @@ def main():
     parser.add_argument("--attention-chunk", type=int, choices=ATTENTION_CHUNKS,
                         help="staged attention chunk; 0 disables splitting; omitted uses native default")
     parser.add_argument("--mlx-attention", action="store_true", help="experimental MLX-layout native attention")
+    parser.add_argument("--fast-decode", action="store_true", help="vectorized g32, single-read GQA8/GQA4 FP32 attention, fused norm, async flush")
     args = parser.parse_args()
-    if args.mlx_attention and (args.resident_workers or args.attention_chunk is not None):
-        parser.error("--mlx-attention conflicts with resident/split attention")
+    if (args.mlx_attention or args.fast_decode) and (args.resident_workers or args.attention_chunk is not None):
+        parser.error("--mlx-attention / --fast-decode conflicts with resident/split attention")
     if args.attention_chunk is not None and args.resident_workers:
         parser.error("--attention-chunk requires staged execution")
     if args.resident_row_tile != 1 and not args.resident_workers:
@@ -448,7 +458,8 @@ def main():
     rows = native_runs(binary, checkpoint, prompt, decode, args.repeats,
                        args.resident_workers, args.resident_row_tile,
                        staged_row_tile=args.staged_row_tile, reuse_prefill=args.reuse_prefill,
-                       attention_chunk=args.attention_chunk, mlx_attention=args.mlx_attention)
+                       attention_chunk=args.attention_chunk, mlx_attention=args.mlx_attention,
+                       fast_decode=args.fast_decode)
     for row in rows:
         print(json.dumps(row), flush=True)
     del tokenizer
@@ -458,7 +469,8 @@ def main():
     report = summarize(rows, prompt, decode, args.repeats,
                        args.resident_workers, args.resident_row_tile,
                        staged_row_tile=args.staged_row_tile, prompt_tokens=args.prompt_tokens,
-                       reuse_prefill=args.reuse_prefill, mlx_attention=args.mlx_attention)
+                       reuse_prefill=args.reuse_prefill, mlx_attention=args.mlx_attention,
+                       fast_decode=args.fast_decode)
     rendered = json.dumps(report, indent=2) + "\n"
     if args.output:
         args.output.write_text(rendered, encoding="utf-8")

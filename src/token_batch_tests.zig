@@ -62,9 +62,9 @@ const MatrixStorage = struct {
     biases: metal.Buffer,
     matrix: metal.Matrix,
 
-    fn init(ctx: metal.Context, rows: u32, cols: u32, quant: bool, seed: usize) !MatrixStorage {
+    fn init(ctx: metal.Context, rows: u32, cols: u32, quant: bool, group_size: u32, seed: usize) !MatrixStorage {
         const elements = @as(usize, rows) * cols;
-        const groups = elements / 64;
+        const groups = elements / group_size;
         const w = try ctx.alloc(elements + 2);
         errdefer w.deinit();
         const scales = try ctx.alloc(groups + 1);
@@ -98,7 +98,7 @@ const MatrixStorage = struct {
                 .cols = cols,
                 .dtype = if (quant) 3 else 0,
                 .bits = if (quant) 4 else 0,
-                .group_size = if (quant) 64 else 0,
+                .group_size = if (quant) group_size else 0,
                 .reserved = if (quant) 1 else 0,
             },
         };
@@ -192,14 +192,16 @@ fn expectOneDispatch(ctx: metal.Context, before: metal.Stats) !void {
 }
 
 test "token batch wrappers are bitwise equal to scalar staged kernels in matched FP32 mode" {
-    try checkBatches(true);
+    try checkBatches(true, 64);
+    try checkBatches(true, 32);
 }
 
 test "token batch wrappers preserve legacy FP32 residual and mixture order" {
-    try checkBatches(false);
+    try checkBatches(false, 64);
+    try checkBatches(false, 32);
 }
 
-fn checkBatches(matched: bool) !void {
+fn checkBatches(matched: bool, group_size: u32) !void {
     const ctx = try context(matched);
     defer ctx.deinit();
     var reference: [max_batch]Token = undefined;
@@ -228,7 +230,7 @@ fn checkBatches(matched: bool) !void {
         for (&storage, 0..) |*matrix, i| {
             const rows: u32 = if (i < 3) ([_]u32{ 5, 3, 1 })[i] else if ((i - 3) % 3 == 2) hidden else gate_rows;
             const cols: u32 = if (i >= 3 and (i - 3) % 3 == 2) down_cols else input_cols;
-            matrix.* = try MatrixStorage.init(ctx, rows, cols, kind == .quant or (kind == .mixed and i % 2 == 0), i);
+            matrix.* = try MatrixStorage.init(ctx, rows, cols, kind == .quant or (kind == .mixed and i % 2 == 0), group_size, i);
             matrix_count += 1;
         }
         const qkv = try ctx.alloc(3 * @sizeOf(metal.Matrix) / 4);
@@ -306,11 +308,11 @@ fn checkBatches(matched: bool) !void {
             }
         }
     }
-    try checkMatvec(ctx, &reference, &actual, scratch);
+    try checkMatvec(ctx, &reference, &actual, scratch, group_size);
 }
 
-fn checkMatvec(ctx: metal.Context, reference: *[max_batch]Token, actual: *[max_batch]Token, scratch: metal.Buffer) !void {
-    const storage = try MatrixStorage.init(ctx, 13, input_cols, true, 97);
+fn checkMatvec(ctx: metal.Context, reference: *[max_batch]Token, actual: *[max_batch]Token, scratch: metal.Buffer, group_size: u32) !void {
+    const storage = try MatrixStorage.init(ctx, 13, input_cols, true, group_size, 97);
     defer storage.deinit();
     const descriptor = try ctx.alloc(@sizeOf(metal.Matrix) / 4);
     defer descriptor.deinit();
@@ -326,7 +328,7 @@ fn checkMatvec(ctx: metal.Context, reference: *[max_batch]Token, actual: *[max_b
                     const in: Slot = if (selector == 0) .attention else .norm;
                     const out: Slot = if (selector == 0) .projection else .logits;
                     for (reference[0..count]) |token|
-                        try ctx.dispatch(stagedName(.qmatvec, tile), &.{ storage.w, storage.scales, storage.biases, token.buf(in), token.buf(out) }, .{ .offset = 4, .scale_offset = 4, .bias_offset = 8, .n = input_cols, .m = 13, .k = 64, .bits = 4, .dtype = 3 }, tiles(13, tile) * 32, 128);
+                        try ctx.dispatch(stagedName(.qmatvec, tile), &.{ storage.w, storage.scales, storage.biases, token.buf(in), token.buf(out) }, .{ .offset = 4, .scale_offset = 4, .bias_offset = 8, .n = input_cols, .m = 13, .k = group_size, .bits = 4, .dtype = 3 }, tiles(13, tile) * 32, 128);
                     try ctx.finish();
                     try storage.resident(ctx);
                     for (actual) |token| try token.resident(ctx);
@@ -355,6 +357,12 @@ fn checkMatvec(ctx: metal.Context, reference: *[max_batch]Token, actual: *[max_b
         try ctx.finish();
         try compareTokens(reference, actual);
     }
+    descriptor.structs(metal.Matrix)[0].group_size = 16;
+    try storage.resident(ctx);
+    for (actual) |token| try token.resident(ctx);
+    try ctx.dispatch("token_batch_matvec", &.{ descriptor, scratch }, .{ .m = max_batch, .n = 1 }, max_batch * 13 * 32, 128);
+    try ctx.finish();
+    try compareTokens(reference, actual);
     descriptor.structs(metal.Matrix)[0].reserved = 0;
     descriptor.structs(metal.Matrix)[0].bits = 0;
     descriptor.structs(metal.Matrix)[0].dtype = 0;

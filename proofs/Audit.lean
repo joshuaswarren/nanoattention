@@ -63,6 +63,10 @@ import Inkling
 #print axioms Resident.int4_pair_indices
 #print axioms Resident.int4_pair_group
 #print axioms Resident.int4_pair_word_bounds
+#print axioms Resident.int4_chunk_indices_g32
+#print axioms Resident.int4_group_word_bounds_g32
+#print axioms Resident.int4_pair_group_g32
+#print axioms Resident.int4_pair_word_bounds_g32
 #print axioms Resident.int4_split_reconstruction
 #print axioms Resident.int4_word_reconstruction
 #print axioms Resident.int4_affine_sum

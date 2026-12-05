@@ -9,8 +9,8 @@
 // Descriptor/geometry rejection never falls back to a raw-input helper.
 
 inline bool prepared_matrix_valid(Matrix m) {
-    return m.reserved == 1 && (m.dtype == 3 || m.dtype == 4) && m.bits == 4 && m.group_size == 64 &&
-           m.rows != 0 && m.cols != 0 && m.cols % 64 == 0 &&
+    return m.reserved == 1 && (m.dtype == 3 || m.dtype == 4) && m.bits == 4 && fast_int4_group(m.group_size) &&
+           m.rows != 0 && m.cols != 0 && m.cols % m.group_size == 0 &&
            m.scale_dtype <= 2 && m.bias_dtype <= 2;
 }
 inline float prepared_affine_weight(device const uchar *bytes, uint dtype, uint group) {
@@ -18,12 +18,12 @@ inline float prepared_affine_weight(device const uchar *bytes, uint dtype, uint 
     return weight(bytes, 0, dtype, group);
 }
 
-// p.n=N (positive multiple of 64), p.m=number of vectors. One grid thread per
+// p.n=N (positive multiple of 32), p.m=number of vectors. One grid thread per
 // 16-input segment, flattened over vectors. Input/output must not overlap.
 kernel void prepare_quant_input(device const float *raw [[buffer(0)]],
                                 device float *prepared [[buffer(1)]],
                                 constant P &p [[buffer(8)]], uint i [[thread_position_in_grid]]) {
-    if (p.n == 0 || p.n % 64 != 0 || p.m == 0) return;
+    if (p.n == 0 || p.n % 32 != 0 || p.m == 0) return;
     uint segments = p.n / 16;
     if (ulong(i) >= ulong(p.m) * segments) return;
     uint vector = i / segments, segment = i % segments;
@@ -59,8 +59,10 @@ inline void matrix_dot_rows_prepared(Matrix m, device const float *x, uint sum_o
                   Rows == RESIDENT_ROW_TILE_4 || Rows == RESIDENT_ROW_TILE_8, "Uncertified row tile");
     #pragma unroll
     for (uint r = 0; r < Rows; ++r) sums[r] = 0;
-    if (!prepared_matrix_valid(m) || sum_offset < m.cols || sum_offset % 64 != 0) return;
-    uint row_words = m.cols / 8, row_groups = m.cols / 64;
+    if (!prepared_matrix_valid(m) || sum_offset < m.cols || sum_offset % 32 != 0) return;
+    uint group_shift = m.group_size == 32u ? 5u : 6u;
+    uint seg_shift = group_shift - 4u;
+    uint row_words = m.cols / 8, row_groups = m.cols >> group_shift;
     device const uint *packed = (device const uint *)m.w;
     for (uint segment = lane; segment < m.cols / 16; segment += 32) {
         float values[16];
@@ -73,7 +75,7 @@ inline void matrix_dot_rows_prepared(Matrix m, device const float *x, uint sum_o
             if (row >= m.rows) continue;
             ulong base = ulong(row) * row_words + segment * 2;
             uint codes0 = packed[base], codes1 = packed[base + 1];
-            uint group = row * row_groups + segment / 4;
+            uint group = row * row_groups + (segment >> seg_shift);
             float scale = prepared_affine_weight(m.scales, m.scale_dtype, group);
             float bias = prepared_affine_weight(m.biases, m.bias_dtype, group);
             float dot = 0;
@@ -106,11 +108,11 @@ inline void staged_qmatvec_prepared(device const uchar *w, device const uchar *s
                             device const uchar *biases, device const float *x,
                             device float *out, constant P &p, uint i, uint lane) {
     uint first = (i / 32) * Rows;
-    if (first >= p.m || p.n == 0 || p.n % 64 != 0 ||
-        p.bits != 4 || p.k != 64 || (p.dtype != 3 && p.dtype != 4) ||
+    if (first >= p.m || p.n == 0 || !fast_int4_group(p.k) || p.n % p.k != 0 ||
+        p.bits != 4 || (p.dtype != 3 && p.dtype != 4) ||
         p.scale_dtype > 2 || p.bias_dtype > 2) return;
     Matrix m = { w + p.offset, scales + p.scale_offset, biases + p.bias_offset,
-                 p.m, p.n, p.dtype, 4, 64, p.scale_dtype, p.bias_dtype, 1 };
+                 p.m, p.n, p.dtype, 4, p.k, p.scale_dtype, p.bias_dtype, 1 };
     float sums[Rows];
     matrix_dot_rows_prepared<Rows>(m, x, m.cols, first, lane, sums);
     #pragma unroll
@@ -152,8 +154,10 @@ inline void matrix_gate_up_rows_prepared(Matrix gate, Matrix up, device const fl
     #pragma unroll
     for (uint r = 0; r < Rows; ++r) { gates[r] = 0; ups[r] = 0; }
     if (!prepared_matrix_valid(gate) || !prepared_matrix_valid(up) ||
-        gate.cols != up.cols || gate.rows != up.rows) return;
-    uint row_words = gate.cols / 8, row_groups = gate.cols / 64;
+        gate.group_size != up.group_size || gate.cols != up.cols || gate.rows != up.rows) return;
+    uint group_shift = gate.group_size == 32u ? 5u : 6u;
+    uint seg_shift = group_shift - 4u;
+    uint row_words = gate.cols / 8, row_groups = gate.cols >> group_shift;
     device const uint *gw = (device const uint *)gate.w;
     device const uint *uw = (device const uint *)up.w;
     for (uint segment = lane; segment < gate.cols / 16; segment += 32) {
@@ -167,7 +171,7 @@ inline void matrix_gate_up_rows_prepared(Matrix gate, Matrix up, device const fl
             if (row >= gate.rows) continue;
             ulong base = ulong(row) * row_words + segment * 2;
             uint g0 = gw[base], g1 = gw[base + 1], u0 = uw[base], u1 = uw[base + 1];
-            uint group = row * row_groups + segment / 4;
+            uint group = row * row_groups + (segment >> seg_shift);
             float gd = 0, ud = 0;
 #if FLINT_MLX_MATH
             #pragma unroll
@@ -218,7 +222,7 @@ inline void staged_gate_up_prepared(device const MLP *experts, device const floa
     uint expert = route < p.n ? ids[route] : p.m;
     device const MLP &mlp = experts[expert];
     if (!prepared_matrix_valid(mlp.gate) || !prepared_matrix_valid(mlp.up) ||
-        mlp.gate.cols != mlp.up.cols || mlp.gate.rows != mlp.up.rows ||
+        mlp.gate.group_size != mlp.up.group_size || mlp.gate.cols != mlp.up.cols || mlp.gate.rows != mlp.up.rows ||
         mlp.gate.rows > p.k || first >= mlp.gate.rows) return;
     float gates[Rows], ups[Rows];
     matrix_gate_up_rows_prepared<Rows>(mlp.gate, mlp.up, x, first, lane, gates, ups);
@@ -234,7 +238,7 @@ inline void staged_down_prepared(device const MLP *experts, device const float *
                         device const uint *ids, device const float *weights,
                         device float *residual, constant P &p, uint i, uint lane) {
     uint first = (i / 32) * Rows;
-    if (first >= p.dim || p.k == 0 || p.k % 64 != 0) return;
+    if (first >= p.dim || p.k == 0 || p.k % 32 != 0) return;
     // Reject each route before its activation read. Residual writes happen only
     // after ALL routes succeed, so rejection cannot partially modify output.
     float outputs[Rows];

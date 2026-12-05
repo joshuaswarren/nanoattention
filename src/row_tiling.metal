@@ -12,13 +12,15 @@ inline void matrix_dot_rows(Matrix m, device const float *x,
                   Rows == RESIDENT_ROW_TILE_4 || Rows == RESIDENT_ROW_TILE_8, "Uncertified row tile");
     #pragma unroll
     for (uint r = 0; r < Rows; ++r) sums[r] = 0;
-    if (m.reserved != 1) {
+    if (m.reserved != 1 || !fast_int4_group(m.group_size) || m.cols % m.group_size != 0) {
         #pragma unroll
         for (uint r = 0; r < Rows; ++r)
             if (first + r < m.rows) sums[r] = matrix_dot(m, x, first + r, lane);
         return;
     }
-    uint row_words = m.cols / 8, row_groups = m.cols / 64;
+    uint group_shift = m.group_size == 32u ? 5u : 6u;
+    uint seg_shift = group_shift - 4u;
+    uint row_words = m.cols / 8, row_groups = m.cols >> group_shift;
     device const uint *packed = (device const uint *)m.w;
     for (uint segment = lane; segment < m.cols / 16; segment += 32) {
         float values[16], input_sum = 0;
@@ -47,7 +49,7 @@ inline void matrix_dot_rows(Matrix m, device const float *x,
             if (row >= m.rows) continue;
             ulong base = ulong(row) * row_words + segment * 2;
             uint codes0 = packed[base], codes1 = packed[base + 1];
-            uint group = row * row_groups + segment / 4;
+            uint group = row * row_groups + (segment >> seg_shift);
             float scale = weight(m.scales, 0, m.scale_dtype, group);
             float bias = weight(m.biases, 0, m.bias_dtype, group);
             float dot = 0;
@@ -112,8 +114,9 @@ inline void staged_qmatvec(device const uchar *w, device const uchar *scales,
                             device float *out, constant P &p, uint i, uint lane) {
     uint first = (i / 32) * Rows;
     if (first >= p.m) return;
+    uint group_size = fast_int4_group(p.k) ? p.k : 64u;
     Matrix m = { w + p.offset, scales + p.scale_offset, biases + p.bias_offset,
-                 p.m, p.n, p.dtype, 4, 64, p.scale_dtype, p.bias_dtype, 1 };
+                 p.m, p.n, p.dtype, 4, group_size, p.scale_dtype, p.bias_dtype, 1 };
     float sums[Rows];
     matrix_dot_rows<Rows>(m, x, first, lane, sums);
     #pragma unroll
@@ -149,14 +152,18 @@ inline void staged_qkv(device const Matrix *matrices, device const float *x,
 template<uint Rows>
 inline void matrix_gate_up_rows(Matrix gate, Matrix up, device const float *x,
                                 uint first, uint lane, thread float *gates, thread float *ups) {
-    if (gate.reserved != 1 || up.reserved != 1 || gate.cols != up.cols || gate.rows != up.rows) {
+    if (gate.reserved != 1 || up.reserved != 1 || !fast_int4_group(gate.group_size) ||
+        gate.group_size != up.group_size || gate.cols % gate.group_size != 0 ||
+        gate.cols != up.cols || gate.rows != up.rows) {
         matrix_dot_rows<Rows>(gate, x, first, lane, gates);
         matrix_dot_rows<Rows>(up, x, first, lane, ups);
         return;
     }
     #pragma unroll
     for (uint r = 0; r < Rows; ++r) { gates[r] = 0; ups[r] = 0; }
-    uint row_words = gate.cols / 8, row_groups = gate.cols / 64;
+    uint group_shift = gate.group_size == 32u ? 5u : 6u;
+    uint seg_shift = group_shift - 4u;
+    uint row_words = gate.cols / 8, row_groups = gate.cols >> group_shift;
     device const uint *gw = (device const uint *)gate.w;
     device const uint *uw = (device const uint *)up.w;
     for (uint segment = lane; segment < gate.cols / 16; segment += 32) {
@@ -186,7 +193,7 @@ inline void matrix_gate_up_rows(Matrix gate, Matrix up, device const float *x,
             if (row >= gate.rows) continue;
             ulong base = ulong(row) * row_words + segment * 2;
             uint g0 = gw[base], g1 = gw[base + 1], u0 = uw[base], u1 = uw[base + 1];
-            uint group = row * row_groups + segment / 4;
+            uint group = row * row_groups + (segment >> seg_shift);
             float gd = 0, ud = 0;
 #if FLINT_MLX_MATH
             #pragma unroll

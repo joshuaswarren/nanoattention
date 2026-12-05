@@ -316,16 +316,21 @@ fn inspect(gpa: std.mem.Allocator, a: std.mem.Allocator, directory: []const u8, 
     }
     try io.print(a, "  bound {d}/{d} weights from {d} mapped bytes\n", .{ bound, program.weights.len, store.bytes });
     if (inkling_vision.hasVisionConfig(a, config)) {
-        var vis = try inkling_vision.VisionEncoder.init(gpa, ctx, &store, config);
-        defer vis.deinit();
-        try io.print(a, "  vision: inkling2_vision layers={d} hidden={d} heads={d} patch={d} merge={d} text_hidden={d}\n", .{
-            vis.cfg.num_hidden_layers,
-            vis.cfg.hidden_size,
-            vis.cfg.num_attention_heads,
-            vis.cfg.native_patch_size,
-            vis.cfg.adapter_merge_size,
-            vis.cfg.text_hidden_size,
-        });
+        if (inkling_vision.VisionEncoder.init(gpa, ctx, &store, config)) |vis_val| {
+            var vis = vis_val;
+            defer vis.deinit();
+            try io.print(a, "  vision: inkling2_vision layers={d} hidden={d} heads={d} patch={d} merge={d} text_hidden={d}\n", .{
+                vis.cfg.num_hidden_layers,
+                vis.cfg.hidden_size,
+                vis.cfg.num_attention_heads,
+                vis.cfg.native_patch_size,
+                vis.cfg.adapter_merge_size,
+                vis.cfg.text_hidden_size,
+            });
+        } else |err| switch (err) {
+            error.UnsupportedVisionModelType => try io.print(a, "  vision: unsupported vision_config (ignored for text engine)\n", .{}),
+            else => return err,
+        }
     }
 }
 

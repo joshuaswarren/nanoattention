@@ -64,9 +64,9 @@ const Storage = struct {
     scales: metal.Buffer,
     biases: metal.Buffer,
     matrix: metal.Matrix,
-    fn init(ctx: metal.Context, rows: usize, cols: usize, quant: bool, dtype: u32, seed: usize) !Storage {
+    fn init(ctx: metal.Context, rows: usize, cols: usize, quant: bool, group_size: u32, dtype: u32, seed: usize) !Storage {
         const elements = rows * cols;
-        const groups = elements / 64;
+        const groups = elements / group_size;
         const w = try ctx.alloc((if (quant) elements / 8 else elements) + 4);
         errdefer w.deinit();
         const scales = try ctx.alloc(groups + 4);
@@ -100,7 +100,7 @@ const Storage = struct {
             .cols = @intCast(cols),
             .dtype = if (quant) 3 else 0,
             .bits = if (quant) 4 else 0,
-            .group_size = if (quant) 64 else 0,
+            .group_size = if (quant) group_size else 0,
             .scale_dtype = dtype,
             .bias_dtype = dtype,
             .reserved = if (quant) 1 else 0,
@@ -214,7 +214,7 @@ fn expectDown(a: Token, b: Token) !void {
     for (b.buf(.x).structs(u32)[hidden..]) |value| try std.testing.expectEqual(guard, value);
 }
 
-fn check(shape: Shape, kind: Kind, matched: bool) !void {
+fn check(shape: Shape, kind: Kind, group_size: u32, matched: bool) !void {
     const ctx = try context(matched);
     defer ctx.deinit();
     var storage: [expert_count * 3]Storage = undefined;
@@ -231,7 +231,7 @@ fn check(shape: Shape, kind: Kind, matched: bool) !void {
             .mixed => expert == shared or (expert == 1 and component != 1) or (expert == 2 and component != 2),
         };
         const cols = if (component == 2) shape.down - (if (expert % 2 == 1) @as(usize, 64) else 0) else shape.input;
-        s.* = try Storage.init(ctx, if (component == 2) hidden else shape.gate + expert * 2, cols, quant, if (kind == .quant_f32) 0 else 2, index + 1);
+        s.* = try Storage.init(ctx, if (component == 2) hidden else shape.gate + expert * 2, cols, quant, group_size, if (kind == .quant_f32) 0 else 2, index + 1);
         matrices += 1;
     }
     for (experts.structs(metal.MLP), 0..) |*m, expert| m.* = .{
@@ -309,8 +309,11 @@ fn check(shape: Shape, kind: Kind, matched: bool) !void {
 }
 
 test "MLP weight2 matched bits: equal/different routes, shared-only, odd batches, tails and dense fallback" {
-    for (shapes) |shape| for ([_]Kind{ .quant_bf16, .quant_f32, .dense, .mixed }) |kind| try check(shape, kind, true);
+    for ([_]u32{ 64, 32 }) |group_size| {
+        for (shapes) |shape| for ([_]Kind{ .quant_bf16, .quant_f32, .dense, .mixed }) |kind| try check(shape, kind, group_size, true);
+    }
 }
 test "MLP weight2 legacy mode retains original fallback and residual order" {
-    try check(shapes[0], .mixed, false);
+    try check(shapes[0], .mixed, 64, false);
+    try check(shapes[0], .mixed, 32, false);
 }

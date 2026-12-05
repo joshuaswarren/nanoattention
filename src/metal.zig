@@ -5,6 +5,8 @@ extern fn fm_is_m3_ultra(*anyopaque) c_int;
 extern fn fm_device_name(*anyopaque) [*:0]const u8;
 extern fn fm_error() [*:0]const u8;
 extern fn fm_finish(*anyopaque) c_int;
+extern fn fm_d2_flush_async(*anyopaque) c_int;
+extern fn fm_d2_finish_split(*anyopaque, c_int, usize, ?*f64, ?*f64) c_int;
 extern fn fm_profile_begin(*anyopaque) c_int;
 extern fn fm_alloc(*anyopaque, usize) ?*anyopaque;
 extern fn fm_wrap(*anyopaque, *anyopaque, usize) ?*anyopaque;
@@ -14,6 +16,8 @@ extern fn fm_address(*anyopaque) u64;
 extern fn fm_resident(*anyopaque, *anyopaque) c_int;
 extern fn fm_resident_write(*anyopaque, *anyopaque) c_int;
 extern fn fm_stats(*anyopaque, *Stats) void;
+extern fn fm_recommended_working_set_size(*anyopaque) u64;
+extern fn fm_blit_copy(*anyopaque, *anyopaque, usize, *anyopaque, usize, usize) c_int;
 
 pub const Stats = extern struct { submissions: u64, dispatches: u64, barriers: u64, gpu_seconds: f64 = 0 };
 
@@ -117,7 +121,7 @@ pub const Context = struct {
         return initMatched(false);
     }
     pub fn initMatched(matched: bool) !Context {
-        const source = @embedFile("kernels.metal") ++ "\n" ++ @embedFile("resident_plan.metal") ++ "\n" ++ @embedFile("row_tiling.metal") ++ "\n" ++ @embedFile("row_tiling_affine.metal") ++ "\n" ++ @embedFile("row_tiling_prepared.metal") ++ "\n" ++ @embedFile("row_tiling_prepared_fused.metal") ++ "\n" ++ @embedFile("row_tiling_fixed.metal") ++ "\n" ++ @embedFile("routing.metal") ++ "\n" ++ @embedFile("dense_matvec.metal") ++ "\n" ++ @embedFile("attention_parallel.metal") ++ "\n" ++ @embedFile("attention_split.metal") ++ "\n" ++ @embedFile("attention_ordered.metal") ++ "\n" ++ @embedFile("attention_mlx.metal") ++ "\n" ++ @embedFile("attention_mlx_wide.metal") ++ "\n" ++ @embedFile("attention_mlx_ring.metal") ++ "\n" ++ @embedFile("attention_mlx_fixed.metal") ++ "\n" ++ @embedFile("attention_gqa_reuse.metal") ++ "\n" ++ @embedFile("attention_gqa_stream.metal") ++ "\n" ++ @embedFile("attention_gqa_grouped.metal") ++ "\n" ++ @embedFile("normalization.metal") ++ "\n" ++ @embedFile("normalization_aligned.metal") ++ "\n" ++ @embedFile("normalization_prepared.metal") ++ "\n" ++ @embedFile("kv_bf16.metal") ++ "\n" ++ @embedFile("resident.metal") ++ "\n" ++ @embedFile("token_batch.metal") ++ "\n" ++ @embedFile("token_batch_attention.metal") ++ "\n" ++ @embedFile("token_batch_weight_reuse.metal") ++ "\n" ++ @embedFile("token_batch_greedy.metal") ++ "\n" ++ @embedFile("token_batch_mlp_weight_reuse.metal");
+        const source = @embedFile("kernels.metal") ++ "\n" ++ @embedFile("resident_plan.metal") ++ "\n" ++ @embedFile("row_tiling.metal") ++ "\n" ++ @embedFile("row_tiling_affine.metal") ++ "\n" ++ @embedFile("row_tiling_prepared.metal") ++ "\n" ++ @embedFile("row_tiling_prepared_fused.metal") ++ "\n" ++ @embedFile("row_tiling_fixed.metal") ++ "\n" ++ @embedFile("routing.metal") ++ "\n" ++ @embedFile("dense_matvec.metal") ++ "\n" ++ @embedFile("attention_parallel.metal") ++ "\n" ++ @embedFile("attention_split.metal") ++ "\n" ++ @embedFile("attention_ordered.metal") ++ "\n" ++ @embedFile("attention_mlx.metal") ++ "\n" ++ @embedFile("attention_mlx_wide.metal") ++ "\n" ++ @embedFile("attention_mlx_ring.metal") ++ "\n" ++ @embedFile("attention_mlx_fixed.metal") ++ "\n" ++ @embedFile("attention_gqa_reuse.metal") ++ "\n" ++ @embedFile("attention_gqa_stream.metal") ++ "\n" ++ @embedFile("attention_gqa_grouped.metal") ++ "\n" ++ @embedFile("normalization.metal") ++ "\n" ++ @embedFile("normalization_aligned.metal") ++ "\n" ++ @embedFile("normalization_prepared.metal") ++ "\n" ++ @embedFile("kv_bf16.metal") ++ "\n" ++ @embedFile("resident.metal") ++ "\n" ++ @embedFile("token_batch.metal") ++ "\n" ++ @embedFile("token_batch_attention.metal") ++ "\n" ++ @embedFile("token_batch_weight_reuse.metal") ++ "\n" ++ @embedFile("token_batch_greedy.metal") ++ "\n" ++ @embedFile("token_batch_mlp_weight_reuse.metal") ++ "\n" ++ @embedFile("row_tiling_fast_g32.metal") ++ "\n" ++ @embedFile("attention_gqa8_fast.metal");
         return .{ .handle = fm_open(if (matched) "#define FLINT_MLX_MATH 1\n" ++ source else source) orelse return failure() };
     }
     pub fn isM3Ultra(self: Context) bool {
@@ -148,6 +152,12 @@ pub const Context = struct {
     pub fn finish(self: Context) !void {
         if (fm_finish(self.handle) == 0) return failure();
     }
+    pub fn flushAsync(self: Context) !void {
+        if (fm_d2_flush_async(self.handle) == 0) return failure();
+    }
+    pub fn finishFast(self: Context, spin_wait: bool) !void {
+        if (fm_d2_finish_split(self.handle, @intFromBool(spin_wait), 0, null, null) == 0) return failure();
+    }
     pub fn resident(self: Context, buffer: Buffer) !void {
         if (fm_resident(self.handle, buffer.handle) == 0) return failure();
     }
@@ -162,6 +172,15 @@ pub const Context = struct {
     pub fn alloc(self: Context, count: usize) !Buffer {
         const bytes = try std.math.mul(usize, count, @sizeOf(f32));
         return .{ .handle = fm_alloc(self.handle, bytes) orelse return failure(), .len = bytes };
+    }
+    pub fn allocBytes(self: Context, bytes: usize) !Buffer {
+        return .{ .handle = fm_alloc(self.handle, bytes) orelse return failure(), .len = bytes };
+    }
+    pub fn recommendedWorkingSetSize(self: Context) u64 {
+        return fm_recommended_working_set_size(self.handle);
+    }
+    pub fn blitCopy(self: Context, src: Buffer, src_off: usize, dst: Buffer, dst_off: usize, size: usize) !void {
+        if (fm_blit_copy(self.handle, src.handle, src_off, dst.handle, dst_off, size) == 0) return failure();
     }
     pub fn wrap(self: Context, mapping: Mapping) !Buffer {
         return .{ .handle = fm_wrap(self.handle, mapping.bytes.ptr, mapping.mapped_length) orelse return failure(), .len = mapping.bytes.len };

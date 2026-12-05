@@ -48,9 +48,9 @@ const Fixture = struct {
     experts: metal.Buffer,
     ids: metal.Buffer,
 
-    fn init(ctx: metal.Context, rows: u32, cols: u32, affine: Affine) !Fixture {
+    fn init(ctx: metal.Context, rows: u32, cols: u32, group_size: u32, affine: Affine) !Fixture {
         const elements: usize = @as(usize, rows) * cols;
-        const groups = elements / 64;
+        const groups = elements / group_size;
         const quantized = try ctx.alloc(1 + 6 * elements / 8);
         errdefer quantized.deinit();
         const scales = try ctx.alloc(1 + 6 * groups);
@@ -97,7 +97,7 @@ const Fixture = struct {
                 .cols = cols,
                 .dtype = 3,
                 .bits = 4,
-                .group_size = 64,
+                .group_size = group_size,
                 .scale_dtype = affine.scale,
                 .bias_dtype = affine.bias,
                 .reserved = 1,
@@ -191,19 +191,22 @@ fn checkRoutes(ctx: metal.Context, fixture: Fixture, routes: u32, raw_stride: u3
 test "fused prepared gate-up preserves every real raw and prepared bit" {
     const ctx = try metal.Context.initMatched(true);
     defer ctx.deinit();
-    for ([_]struct { rows: u32, cols: u32 }{ .{ .rows = 64, .cols = 512 }, .{ .rows = 128, .cols = 2048 } }) |shape| {
-        for ([_]u32{ 0, 1, 2 }) |scale_dtype| {
-            for ([_]u32{ 0, 1, 2 }) |bias_dtype| {
-                const fixture = try Fixture.init(ctx, shape.rows, shape.cols, .{ .scale = scale_dtype, .bias = bias_dtype });
-                defer fixture.deinit();
-                for ([_]u32{ 3, 4 }) |storage_dtype| {
-                    for (fixture.experts.structs(metal.MLP)) |*expert| {
-                        expert.gate.dtype = storage_dtype;
-                        expert.up.dtype = storage_dtype;
-                    }
-                    for ([_]u32{ 0, 2 }) |routes| {
-                        for ([_]u32{ shape.rows + 64, shape.rows + 128 }) |raw_stride|
-                            try checkRoutes(ctx, fixture, routes, raw_stride);
+    for ([_]u32{ 64, 32 }) |group_size| {
+        for ([_]struct { rows: u32, cols: u32 }{ .{ .rows = 64, .cols = 512 }, .{ .rows = 128, .cols = 2048 } }) |shape| {
+            for ([_]u32{ 0, 1, 2 }) |scale_dtype| {
+                for ([_]u32{ 0, 1, 2 }) |bias_dtype| {
+                    const fixture = try Fixture.init(ctx, shape.rows, shape.cols, group_size, .{ .scale = scale_dtype, .bias = bias_dtype });
+                    defer fixture.deinit();
+                    for ([_]u32{ 3, 4 }) |storage_dtype| {
+                        for (fixture.experts.structs(metal.MLP)) |*expert| {
+                            expert.gate.dtype = storage_dtype;
+                            expert.up.dtype = storage_dtype;
+                        }
+                        for ([_]u32{ 0, 2 }) |routes| {
+                            const strides = if (group_size == 32) [_]u32{ shape.rows + 32, shape.rows + 64 } else [_]u32{ shape.rows + 64, shape.rows + 128 };
+                            for (strides) |raw_stride|
+                                try checkRoutes(ctx, fixture, routes, raw_stride);
+                        }
                     }
                 }
             }
@@ -215,6 +218,7 @@ const Invalid = enum {
     unreserved,
     bits,
     group,
+    mismatched_group,
     dtype,
     columns,
     empty_columns,
@@ -231,7 +235,8 @@ fn invalidate(expert: *metal.MLP, reason: Invalid, invalidate_gate: bool) void {
     switch (reason) {
         .unreserved => matrix.reserved = 0,
         .bits => matrix.bits = 8,
-        .group => matrix.group_size = 32,
+        .group => matrix.group_size = 16,
+        .mismatched_group => matrix.group_size = 32,
         .dtype => matrix.dtype = 2,
         .columns => matrix.cols = 63,
         .empty_columns => matrix.cols = 0,
@@ -262,7 +267,7 @@ fn invalidate(expert: *metal.MLP, reason: Invalid, invalidate_gate: bool) void {
 test "fused prepared gate-up rejects invalid descriptors and group sizes uniformly" {
     const ctx = try metal.Context.initMatched(true);
     defer ctx.deinit();
-    const fixture = try Fixture.init(ctx, 64, 512, .{ .scale = 2, .bias = 1 });
+    const fixture = try Fixture.init(ctx, 64, 512, 64, .{ .scale = 2, .bias = 1 });
     defer fixture.deinit();
     const valid = fixture.experts.structs(metal.MLP)[1];
     const raw = try ctx.alloc(128 + guards);
@@ -295,7 +300,7 @@ test "fused prepared gate-up rejects invalid descriptors and group sizes uniform
             try expectPoison(raw);
             try expectPoison(prepared);
         }
-        for ([_]u32{ 0, 63, 65, 127 }) |bad_stride| {
+        for ([_]u32{ 0, 31, 33, 63, 65, 127 }) |bad_stride| {
             try ctx.dispatch(fused[ti], &.{ unread, unread, unread, raw, prepared }, .{ .n = 0, .m = 0, .k = bad_stride }, threads, threads);
             try ctx.finish();
             try expectPoison(raw);

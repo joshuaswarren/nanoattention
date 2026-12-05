@@ -259,3 +259,22 @@ session (single-token decode, then a multi-token continuation of the same
 cache) produced different tokens there and so a different trajectory. The cause
 (this worker or mlx-lm's continuation of a rotating cache) was not
 investigated.
+
+## Qwen4-35B-A3B + DFlash2 as a coding agent
+
+`tools/qwen4_adapter.py`, `tools/qwen4_tool_protocol.py`, `tools/qwen4_agent.py`,
+and `tools/check_qwen4_codegraff.py` wire Qwen4-35B-A3B (`qwen4_moe`) with
+DFlash2 speculative decoding into Codegraff over loopback using `nano session`
+and the built-in `nanoattention` (`nanoattention/flint`) route:
+
+```sh
+python3 tools/check_qwen4_codegraff.py /path/to/Qwen4-35B-A3B-MLX-4bit \
+  --draft /path/to/Qwen4-35B-A3B-Dflash2 \
+  --graff /path/to/installed/graff --context 32768
+```
+
+Verified on Apple M3 Ultra (`60`-core GPU, `256 GB`) against installed
+Codegraff: **3 completion requests**, **1 resident native worker**, **6/6
+unchanged fixture tests passed**, **100% KV/GDN prefix reuse** (`0 -> 2,890 ->
+3,164` cached tokens), **71 speculative batches**, **0 failures**, and **4/4
+turns** bit-identical greedy token parity (`nano session == nano session --draft`).

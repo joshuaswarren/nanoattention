@@ -63,9 +63,9 @@ const Storage = struct {
     scales: metal.Buffer,
     biases: metal.Buffer,
     matrix: metal.Matrix,
-    fn init(ctx: metal.Context, n: usize, cols: usize, scale_dtype: u32, bias_dtype: u32, seed: usize) !Storage {
+    fn init(ctx: metal.Context, n: usize, cols: usize, group_size: u32, scale_dtype: u32, bias_dtype: u32, seed: usize) !Storage {
         const elements = n * cols;
-        const groups = elements / 64;
+        const groups = elements / group_size;
         const w = try ctx.alloc(elements / 8 + 4);
         errdefer w.deinit();
         const scales = try ctx.alloc(groups + 4);
@@ -96,7 +96,7 @@ const Storage = struct {
             .cols = @intCast(cols),
             .dtype = 3,
             .bits = 4,
-            .group_size = 64,
+            .group_size = group_size,
             .scale_dtype = scale_dtype,
             .bias_dtype = bias_dtype,
             .reserved = 1,
@@ -239,52 +239,55 @@ test "weight2 matched producers are bitwise original across batches, tiled tails
     defer descriptors.deinit();
     const single = try ctx.alloc(@sizeOf(metal.Matrix) / 4);
     defer single.deinit();
-    // 64: inactive lanes; 576: lanes with a second segment; 1088: three
+    // 32/64: inactive lanes; 576: lanes with a second segment; 1088: three
     // segments for early lanes. Each Q/K/V has its own valid column count.
-    for ([_]usize{ 64, 576, 1088 }) |cols| {
-        for ([_][2]u32{ .{ 2, 2 }, .{ 0, 0 }, .{ 2, 0 }, .{ 0, 2 } }) |dtypes| {
-            var storage: [5]Storage = undefined;
-            var initialized: usize = 0;
-            defer for (storage[0..initialized]) |s| s.deinit();
-            for (&storage, rows, 0..) |*s, n, index| {
-                const offset: usize = switch (index) {
-                    1, 4 => 64,
-                    2 => 128,
-                    else => 0,
-                };
-                s.* = try Storage.init(ctx, n, cols + offset, dtypes[0], dtypes[1], index + 1);
-                initialized += 1;
-                descriptors.structs(metal.Matrix)[index] = s.matrix;
-            }
-            for ([_]u32{ 1, 2, 4, 8 }) |tile| {
-                for (1..9) |batch| {
-                    for (0..3) |op| {
-                        fixture.reset(cols + 128);
-                        // Absent odd partners and inactive tokens have no valid
-                        // addresses, rather than silently sharing live buffers.
-                        for (batch..8) |inactive| {
-                            fixture.reference_scratch.structs(TokenScratch)[inactive] = .{};
-                            fixture.candidate_scratch.structs(TokenScratch)[inactive] = .{};
+    for ([_]u32{ 64, 32 }) |group_size| {
+        const widths = if (group_size == 32) [_]usize{ 32, 576, 1088 } else [_]usize{ 64, 576, 1088 };
+        for (widths) |cols| {
+            for ([_][2]u32{ .{ 2, 2 }, .{ 0, 0 }, .{ 2, 0 }, .{ 0, 2 } }) |dtypes| {
+                var storage: [5]Storage = undefined;
+                var initialized: usize = 0;
+                defer for (storage[0..initialized]) |s| s.deinit();
+                for (&storage, rows, 0..) |*s, n, index| {
+                    const offset: usize = switch (index) {
+                        1, 4 => group_size,
+                        2 => group_size * 2,
+                        else => 0,
+                    };
+                    s.* = try Storage.init(ctx, n, cols + offset, group_size, dtypes[0], dtypes[1], index + 1);
+                    initialized += 1;
+                    descriptors.structs(metal.Matrix)[index] = s.matrix;
+                }
+                for ([_]u32{ 1, 2, 4, 8 }) |tile| {
+                    for (1..9) |batch| {
+                        for (0..3) |op| {
+                            fixture.reset(cols + group_size * 2);
+                            // Absent odd partners and inactive tokens have no valid
+                            // addresses, rather than silently sharing live buffers.
+                            for (batch..8) |inactive| {
+                                fixture.reference_scratch.structs(TokenScratch)[inactive] = .{};
+                                fixture.candidate_scratch.structs(TokenScratch)[inactive] = .{};
+                            }
+                            try fixture.resident(ctx);
+                            for (storage) |s| try s.resident(ctx);
+                            var total: usize = 0;
+                            var descriptor = descriptors;
+                            if (op == 0) {
+                                for (rows[0..3]) |n| total += tiles(n, tile);
+                            } else {
+                                single.structs(metal.Matrix)[0] = storage[op + 2].matrix;
+                                descriptor = single;
+                                total = tiles(rows[op + 2], tile);
+                            }
+                            const p: metal.Params = .{ .m = @intCast(batch), .n = tile, .bits = if (op == 0) 0 else @intCast(op - 1) };
+                            const old: [:0]const u8 = if (op == 0) "token_batch_qkv" else "token_batch_matvec";
+                            const new: [:0]const u8 = if (op == 0) "token_batch_qkv_weight2" else "token_batch_matvec_weight2";
+                            try ctx.dispatch(old, &.{ descriptor, fixture.reference_scratch }, p, batch * total * 32, 128);
+                            // One extra SIMD tests bounds/partial 128-thread groups.
+                            try ctx.dispatch(new, &.{ descriptor, fixture.candidate_scratch }, p, ((batch + 1) / 2 * total + 1) * 32, 128);
+                            try ctx.finish();
+                            try fixture.expect(batch, op, cols + group_size * 2);
                         }
-                        try fixture.resident(ctx);
-                        for (storage) |s| try s.resident(ctx);
-                        var total: usize = 0;
-                        var descriptor = descriptors;
-                        if (op == 0) {
-                            for (rows[0..3]) |n| total += tiles(n, tile);
-                        } else {
-                            single.structs(metal.Matrix)[0] = storage[op + 2].matrix;
-                            descriptor = single;
-                            total = tiles(rows[op + 2], tile);
-                        }
-                        const p: metal.Params = .{ .m = @intCast(batch), .n = tile, .bits = if (op == 0) 0 else @intCast(op - 1) };
-                        const old: [:0]const u8 = if (op == 0) "token_batch_qkv" else "token_batch_matvec";
-                        const new: [:0]const u8 = if (op == 0) "token_batch_qkv_weight2" else "token_batch_matvec_weight2";
-                        try ctx.dispatch(old, &.{ descriptor, fixture.reference_scratch }, p, batch * total * 32, 128);
-                        // One extra SIMD tests bounds/partial 128-thread groups.
-                        try ctx.dispatch(new, &.{ descriptor, fixture.candidate_scratch }, p, ((batch + 1) / 2 * total + 1) * 32, 128);
-                        try ctx.finish();
-                        try fixture.expect(batch, op, cols + 128);
                     }
                 }
             }
@@ -297,7 +300,7 @@ test "weight2 rejects malformed parameters, descriptors, and missing token input
     defer ctx.deinit();
     const fixture = try Fixture.init(ctx);
     defer fixture.deinit();
-    const storage = try Storage.init(ctx, rows[0], 64, 2, 2, 7);
+    const storage = try Storage.init(ctx, rows[0], 64, 64, 2, 2, 7);
     defer storage.deinit();
     const descriptors = try ctx.alloc(3 * @sizeOf(metal.Matrix) / 4);
     defer descriptors.deinit();
@@ -316,7 +319,7 @@ test "weight2 rejects malformed parameters, descriptors, and missing token input
         } else switch (case) {
             4 => m.reserved = 0,
             5 => m.bits = 8,
-            6 => m.group_size = 32,
+            6 => m.group_size = 16,
             7 => m.cols = 0,
             8 => m.cols = 63,
             9 => m.weight = 0,

@@ -39,17 +39,24 @@ kernel void qembedding(device const uchar *w [[buffer(0)]], device const uchar *
                        constant P &p [[buffer(8)]], uint i [[thread_position_in_grid]]) {
     if (i < p.n) out[i] = affine_weight(w, scales, biases, p, ulong(p.pos) * p.n + i);
 }
-// Flint's hot INT4/group-64 path uses two packed words / 16 inputs per lane,
-// like MLX qmv_fast. Each segment stays within one 64-weight affine group.
+inline bool fast_int4_group(uint group_size) {
+    return group_size == 32u || group_size == 64u;
+}
+// Flint's hot INT4/group-{32,64} path uses two packed words / 16 inputs per lane,
+// like MLX qmv_fast. Each segment stays within one affine group.
 // This changes FP32 reduction association; parity tests remain mandatory.
-inline float dot4_g64(device const uchar *w, device const uchar *scales, device const uchar *biases,
-                      uint scale_dtype, uint bias_dtype, device const float *x,
-                      uint cols, uint row, uint lane) {
+template<uint GroupSize>
+inline float dot4_grouped(device const uchar *w, device const uchar *scales, device const uchar *biases,
+                          uint scale_dtype, uint bias_dtype, device const float *x,
+                          uint cols, uint row, uint lane) {
+    static_assert(GroupSize == 32u || GroupSize == 64u, "Unsupported fast INT4 group size");
+    constexpr uint segs_per_group = GroupSize / 16u;
+    uint row_groups = cols / GroupSize;
     device const uint *packed = (device const uint *)(w + ulong(row) * (cols / 2));
     float sum = 0;
     for (uint segment = lane; segment < cols / 16; segment += 32) {
         uint codes0 = packed[segment * 2], codes1 = packed[segment * 2 + 1];
-        uint group = row * (cols / 64) + segment / 4;
+        uint group = row * row_groups + segment / segs_per_group;
         float scale = weight(scales, 0, scale_dtype, group), bias = weight(biases, 0, bias_dtype, group);
         float dot = 0, input_sum = 0;
 #if FLINT_MLX_MATH
@@ -85,14 +92,30 @@ inline float dot4_g64(device const uchar *w, device const uchar *scales, device 
     }
     return sum;
 }
+inline float dot4_g64(device const uchar *w, device const uchar *scales, device const uchar *biases,
+                      uint scale_dtype, uint bias_dtype, device const float *x,
+                      uint cols, uint row, uint lane) {
+    return dot4_grouped<64u>(w, scales, biases, scale_dtype, bias_dtype, x, cols, row, lane);
+}
+kernel void qmatvec4_g32(device const uchar *w [[buffer(0)]], device const uchar *scales [[buffer(1)]],
+                         device const uchar *biases [[buffer(2)]], device const float *x [[buffer(3)]],
+                         device float *out [[buffer(4)]], constant P &p [[buffer(8)]],
+                         uint i [[thread_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+    uint row = i / 32;
+    if (row >= p.m) return;
+    float sum = dot4_grouped<32u>(w + p.offset, scales + p.scale_offset, biases + p.bias_offset,
+                                  p.scale_dtype, p.bias_dtype, x, p.n, row, lane);
+    sum = simd_sum(sum);
+    if (lane == 0) out[row] = sum;
+}
 kernel void qmatvec4_g64(device const uchar *w [[buffer(0)]], device const uchar *scales [[buffer(1)]],
                          device const uchar *biases [[buffer(2)]], device const float *x [[buffer(3)]],
                          device float *out [[buffer(4)]], constant P &p [[buffer(8)]],
                          uint i [[thread_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
     uint row = i / 32;
     if (row >= p.m) return;
-    float sum = dot4_g64(w + p.offset, scales + p.scale_offset, biases + p.bias_offset,
-                         p.scale_dtype, p.bias_dtype, x, p.n, row, lane);
+    float sum = dot4_grouped<64u>(w + p.offset, scales + p.scale_offset, biases + p.bias_offset,
+                                  p.scale_dtype, p.bias_dtype, x, p.n, row, lane);
     sum = simd_sum(sum);
     if (lane == 0) out[row] = sum;
 }
@@ -206,7 +229,8 @@ inline float matrix_weight(Matrix m, ulong i) {
 }
 
 inline float matrix_dot(Matrix m, device const float *x, uint row, uint lane) {
-    if (m.reserved == 1) return dot4_g64(m.w, m.scales, m.biases, m.scale_dtype, m.bias_dtype, x, m.cols, row, lane);
+    if (m.reserved == 1 && m.group_size == 64u) return dot4_grouped<64u>(m.w, m.scales, m.biases, m.scale_dtype, m.bias_dtype, x, m.cols, row, lane);
+    if (m.reserved == 1 && m.group_size == 32u) return dot4_grouped<32u>(m.w, m.scales, m.biases, m.scale_dtype, m.bias_dtype, x, m.cols, row, lane);
     float sum = 0;
     for (uint col = lane; col < m.cols; col += 32) sum += matrix_weight(m, ulong(row) * m.cols + col) * x[col];
     return sum;

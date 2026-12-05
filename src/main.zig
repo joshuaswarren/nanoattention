@@ -43,4 +43,5 @@ test {
     _ = @import("affine_load_tests.zig");
     _ = @import("router_bf16_tests.zig");
     _ = @import("replay_tests.zig");
+    _ = @import("fast_g32_tests.zig");
 }

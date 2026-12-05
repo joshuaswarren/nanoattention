@@ -133,6 +133,11 @@ pub const Model = struct {
     down_row_tile: u32 = 0,
     attention_chunk: u32 = 0,
     mlx_attention: bool = false,
+    fast_decode: bool = false,
+    fast_gqa_heads: u32 = 0,
+    fast_sliding_blocks: u32 = 0,
+    fast_global_blocks: u32 = 0,
+    fast_flush_mode: u32 = 0,
     trace_position: ?u32 = null,
 
     pub fn init(gpa: std.mem.Allocator, ctx: metal.Context, directory: []const u8, context: u32) !Model {
@@ -164,7 +169,7 @@ pub const Model = struct {
             .config_map = mapping,
             .parsed = parsed,
             .cfg = cfg,
-            .store = try weights.Store.init(a, ctx, directory, if (cfg.quantization) |q| q.group_size else 0),
+            .store = try weights.Store.init(a, ctx, directory, if (cfg.effectiveQuantization()) |q| q.group_size else 0),
             .context = context,
             .kv_bf16 = kv_bf16,
         };
@@ -320,7 +325,7 @@ pub const Model = struct {
         self.activation_prepared = try self.alloc(try std.math.add(usize, activation, activation / 16));
     }
     fn prepareQuant(self: *const Model, raw: Buffer, prepared: Buffer, columns: u32, vectors: u32) !void {
-        if (columns == 0 or columns % 64 != 0) return error.InvalidPreparedGeometry;
+        if (columns == 0 or columns % 32 != 0) return error.InvalidPreparedGeometry;
         const raw_words = try std.math.mul(usize, columns, vectors);
         const words = try std.math.add(usize, raw_words, raw_words / 16);
         if (raw_words > raw.len / 4 or words > prepared.len / 4) return error.PreparedScratchTooSmall;
@@ -334,7 +339,7 @@ pub const Model = struct {
         p.m = @intCast(w.tensor.shape[0]);
         p.n = @intCast(w.tensor.shape[1]);
         if (w.quant) |q| {
-            const fast = q.bits == 4 and q.group_size == 64 and p.n % 64 == 0 and p.offset % 4 == 0;
+            const fast = q.bits == 4 and weights.fastInt4GroupSize(q.group_size) and p.n != 0 and p.n % q.group_size == 0 and p.offset % 4 == 0;
             const tile = if (fast) row_tile else 1;
             var input = x;
             if (fast and self.prepared_inputs) {
@@ -347,6 +352,11 @@ pub const Model = struct {
                 4 => "staged_qmatvec_prepared_t4",
                 8 => "staged_qmatvec_prepared_t8",
                 else => "staged_qmatvec_prepared_t1",
+            } else if (self.fast_decode) switch (tile) {
+                2 => "staged_qmatvec_g32_t2",
+                4 => "staged_qmatvec_g32_t4",
+                8 => "staged_qmatvec_g32_t8",
+                else => "staged_qmatvec_g32_t1",
             } else if (self.affine_loads) switch (tile) {
                 2 => "staged_qmatvec_affine_t2",
                 4 => "staged_qmatvec_affine_t4",
@@ -361,13 +371,13 @@ pub const Model = struct {
                 2 => "staged_qmatvec_t2",
                 4 => "staged_qmatvec_t4",
                 8 => "staged_qmatvec_t8",
-                else => "qmatvec4_g64",
+                else => if (q.group_size == 32) "qmatvec4_g32" else "qmatvec4_g64",
             };
             try self.ctx.dispatch(kernel, &.{ w.buffer, q.scales, q.biases, input, out }, p, ((@as(usize, p.m) + tile - 1) / tile) * 32, 128);
         } else {
-            const packed_router = self.packed_router and self.mlx_attention and (p.dtype == 0 or p.dtype == 2) and p.m == 256 and p.n == 2048;
+            const packed_router = (self.packed_router or self.fast_decode) and self.mlx_attention and (p.dtype == 0 or p.dtype == 2) and p.m == 256 and p.n == 2048;
             const split = p.m <= 256 and p.n >= 512 and p.n <= resident.certified.dense_max_cols and p.dtype <= 2;
-            const kernel: [:0]const u8 = if (packed_router) (if (p.dtype == 2) "dense_matvec_router_bf16" else "dense_matvec_router_f32") else if (split) switch (p.dtype) {
+            const kernel: [:0]const u8 = if (packed_router) (if (self.fast_decode and p.dtype == 2) "dense_matvec_router_bf16_vec4" else if (p.dtype == 2) "dense_matvec_router_bf16" else "dense_matvec_router_f32") else if (split) switch (p.dtype) {
                 0 => "dense_matvec_split_f32",
                 1 => "dense_matvec_split_f16",
                 2 => "dense_matvec_split_bf16",
@@ -386,7 +396,7 @@ pub const Model = struct {
     fn qkv(self: *const Model, layer: Layer) !void {
         const s = self.scratch;
         const matrices = layer.qkv_descriptors.structs(metal.Matrix);
-        // Only combine the established INT4/g64 fast path. Other checkpoint
+        // Only combine the established INT4/g32 or INT4/g64 fast path. Other checkpoint
         // formats retain their existing dtype-specialized projections.
         if (matrices[0].reserved != 1 or matrices[1].reserved != 1 or matrices[2].reserved != 1) {
             try self.matvec(layer.q, s.norm, s.q);
@@ -407,6 +417,11 @@ pub const Model = struct {
             4 => "staged_qkv_prepared_t4",
             8 => "staged_qkv_prepared_t8",
             else => "staged_qkv_prepared_t1",
+        } else if (self.fast_decode) switch (tile) {
+            2 => "staged_qkv_g32_t2",
+            4 => "staged_qkv_g32_t4",
+            8 => "staged_qkv_g32_t8",
+            else => "staged_qkv_g32_t1",
         } else if (self.affine_loads) switch (tile) {
             2 => "staged_qkv_affine_t2",
             4 => "staged_qkv_affine_t4",
@@ -453,10 +468,47 @@ pub const Model = struct {
         if (self.scratch.down_outputs == null)
             self.scratch.down_outputs = try self.alloc(try std.math.mul(usize, @as(usize, self.cfg.num_experts_per_tok) + 1, self.cfg.hidden_size));
     }
-    fn fusedMLP(self: *const Model, layer: Layer, routed: u32, shared_index: u32, stride: u32) !void {
+    fn fusedMLP(self: *const Model, layer: Layer, routed: u32, shared_index: u32, stride: u32, next_norm: ?Weight) !void {
         const s = self.scratch;
         const p: metal.Params = .{ .n = routed, .m = shared_index, .k = stride, .dim = self.cfg.hidden_size };
         const tile = if (self.gate_row_tile == 0) self.staged_row_tile else self.gate_row_tile;
+        const down_tile = if (self.down_row_tile == 0) self.staged_row_tile else self.down_row_tile;
+        if (self.fast_decode) {
+            const routed_rows: u32 = if (routed != 0) self.cfg.moe_intermediate_size else 0;
+            const shared_rows: u32 = if (routed != 0) self.cfg.shared_expert_intermediate_size else stride;
+            var gp = p;
+            gp.heads = routed_rows;
+            gp.kv_heads = shared_rows;
+            const gate_fast: [:0]const u8 = switch (tile) {
+                2 => "staged_gate_up_g32_t2",
+                4 => "staged_gate_up_g32_t4",
+                8 => "staged_gate_up_g32_t8",
+                else => "staged_gate_up_g32_t1",
+            };
+            const routed_tiles = if (routed != 0) @as(usize, routed) * ((@as(usize, routed_rows) + tile - 1) / tile) else 0;
+            const shared_tiles = (@as(usize, shared_rows) + tile - 1) / tile;
+            try self.ctx.dispatch(gate_fast, &.{ layer.descriptors, s.norm, s.route_ids, s.activation }, gp, (routed_tiles + shared_tiles) * 32, 128);
+            const down_fast: [:0]const u8 = switch (down_tile) {
+                2 => "staged_down_parallel_g32_t2",
+                4 => "staged_down_parallel_g32_t4",
+                8 => "staged_down_parallel_g32_t8",
+                else => "staged_down_parallel_g32_t1",
+            };
+            const temporary = s.down_outputs orelse return error.ParallelDownNotPrepared;
+            try self.ctx.dispatch(down_fast, &.{ layer.descriptors, s.activation, s.route_ids, s.route_weights, temporary }, p, (@as(usize, routed) + 1) * ((@as(usize, self.cfg.hidden_size) + down_tile - 1) / down_tile) * 32, 128);
+            if (next_norm) |nw| {
+                if (self.cfg.hidden_size == resident.certified.aligned_norm_dim) {
+                    var mp = nw.params();
+                    mp.n = routed;
+                    mp.dim = self.cfg.hidden_size;
+                    mp.eps = @floatCast(self.cfg.rms_norm_eps);
+                    try self.ctx.dispatch("staged_down_merge_rmsnorm", &.{ temporary, s.route_weights, s.x, nw.buffer, s.norm }, mp, resident.certified.aligned_norm_threads, resident.certified.aligned_norm_threads);
+                    return;
+                }
+            }
+            try self.ctx.dispatch("staged_down_merge", &.{ temporary, s.route_weights, s.x }, p, self.cfg.hidden_size, 128);
+            return;
+        }
         const gate: [:0]const u8 = if (self.prepared_inputs and self.prepared_fused_gate) switch (tile) {
             2 => "staged_gate_up_prepared_fused_t2",
             4 => "staged_gate_up_prepared_fused_t4",
@@ -483,7 +535,6 @@ pub const Model = struct {
             8 => "staged_gate_up_t8",
             else => "fused_gate_up",
         };
-        const down_tile = if (self.down_row_tile == 0) self.staged_row_tile else self.down_row_tile;
         const down: [:0]const u8 = if (self.prepared_inputs) switch (down_tile) {
             2 => "staged_down_prepared_t2",
             4 => "staged_down_prepared_t4",
@@ -637,6 +688,16 @@ pub const Model = struct {
         if (self.position != 0 or self.failed or self.resident_execution != null or self.attention_chunk != 0) return error.ConflictingAttentionMode;
         self.mlx_attention = true;
     }
+    pub fn enableFastDecode(self: *Model) !void {
+        if (self.batch != null or self.prepared_inputs or self.kv_bf16 or self.resident_execution != null or self.attention_chunk != 0)
+            return error.ConflictingAttentionMode;
+        if (!self.mlx_attention) try self.enableMlxAttention();
+        try self.prepareParallelDown();
+        if (self.staged_row_tile == 1) self.staged_row_tile = 2;
+        if (self.head_row_tile == 0) self.head_row_tile = 2;
+        if (self.down_row_tile == 0) self.down_row_tile = 1;
+        self.fast_decode = true;
+    }
     pub fn setAttentionChunk(self: *Model, chunk: u32) !void {
         if (chunk != 0 and !resident.certified.validAttentionChunk(chunk)) return error.InvalidAttentionChunk;
         if (self.position != 0 or self.failed) return error.AttentionTuningNeedsFreshSequence;
@@ -723,7 +784,7 @@ pub const Model = struct {
     pub fn prepareBatch(self: *Model) !void {
         if (self.prepared_inputs) return error.PreparedInputsRequireOrdinaryMatched;
         if (self.batch != null) return;
-        if (!self.mlx_attention or self.resident_execution != null or self.trace_position != null)
+        if (!self.mlx_attention or self.resident_execution != null or self.trace_position != null or self.fast_decode)
             return error.BatchRequiresMatchedStaged;
         if (self.head.matrix().reserved != 1) return error.UnsupportedBatchWeights;
         for (self.layers) |layer| {
@@ -929,11 +990,11 @@ pub const Model = struct {
         batch.count = 0;
         return self.scratch.logits.floats();
     }
-    fn encodeInput(self: *Model, layer: Layer, i: usize) !void {
+    fn encodeInput(self: *Model, layer: Layer, i: usize, skip_norm: bool) !void {
         const c = self.cfg;
         const s = self.scratch;
         try self.trace(i, "input", s.x, c.hidden_size);
-        try self.norm(layer.input_norm, s.x, s.norm, 1, c.hidden_size);
+        if (!skip_norm) try self.norm(layer.input_norm, s.x, s.norm, 1, c.hidden_size);
         try self.trace(i, "input_norm", s.norm, c.hidden_size);
         try self.qkv(layer);
         try self.trace(i, "q_raw", s.q, c.num_attention_heads * c.head_dim);
@@ -954,7 +1015,11 @@ pub const Model = struct {
         qp.eps = @floatCast(c.rms_norm_eps);
         qp.theta = if (self.mlx_attention) @log2(@as(f32, @floatCast(c.rope_theta))) else @floatCast(c.rope_theta);
         qp.bits = @intFromBool(c.rope(i));
-        try self.ctx.dispatch(if (layer.kv_bf16) "qk_rope_cache_aligned_bf16" else if (self.mlx_attention and c.head_dim == resident.certified.aligned_head_dim) "qk_rope_cache_aligned" else "qk_rope_cache_fused", &.{ s.q, s.k, s.v, layer.q_norm.buffer, layer.k_norm.buffer, layer.keys, layer.values }, qp, @as(usize, c.num_attention_heads + c.num_key_value_heads) * 32, 32);
+        if (self.fast_decode and !layer.kv_bf16 and c.head_dim == resident.certified.aligned_head_dim) {
+            try self.ctx.dispatch("qk_rope_cache_aligned_fast", &.{ s.q, s.k, s.v, layer.q_norm.buffer, layer.k_norm.buffer, layer.keys, layer.values }, qp, @as(usize, c.num_attention_heads + c.num_key_value_heads) * 32, 128);
+        } else {
+            try self.ctx.dispatch(if (layer.kv_bf16) "qk_rope_cache_aligned_bf16" else if (self.mlx_attention and c.head_dim == resident.certified.aligned_head_dim) "qk_rope_cache_aligned" else "qk_rope_cache_fused", &.{ s.q, s.k, s.v, layer.q_norm.buffer, layer.k_norm.buffer, layer.keys, layer.values }, qp, @as(usize, c.num_attention_heads + c.num_key_value_heads) * 32, 32);
+        }
         try self.trace(i, "q", s.q, c.num_attention_heads * c.head_dim);
         try self.trace(i, "k", s.k, c.num_key_value_heads * c.head_dim);
     }
@@ -972,7 +1037,36 @@ pub const Model = struct {
         ap.window = if (c.sliding(i)) c.sliding_window else 0;
         ap.scale = 1 / @sqrt(@as(f32, @floatFromInt(c.head_dim)));
         const length = if (ap.window == 0) self.position + 1 else @min(self.position + 1, ap.window);
-        if (self.mlx_attention and c.head_dim == 128 and c.num_attention_heads / c.num_key_value_heads <= 32) {
+        if (self.fast_decode and !layer.kv_bf16 and c.head_dim == 128 and c.num_attention_heads == c.num_key_value_heads * 8) {
+            ap.k = if (ap.window != 0 and self.fast_sliding_blocks != 0)
+                self.fast_sliding_blocks
+            else if (ap.window == 0 and self.fast_global_blocks != 0)
+                self.fast_global_blocks
+            else if (length < 256)
+                16
+            else if (length <= 1024)
+                32
+            else if (length < 16384)
+                64
+            else
+                resident.certified.mlxLargeDeviceBlocks(length);
+            const state_words = try std.math.mul(usize, c.num_attention_heads, @as(usize, ap.k) * resident.certified.mlx_attention_state_stride);
+            if (state_words > s.attention_scores.len / @sizeOf(f32)) return error.InvalidAttentionChunk;
+            const gqa_heads: u32 = if (self.fast_gqa_heads != 0)
+                self.fast_gqa_heads
+            else if (length >= 256 and length <= 2048)
+                2
+            else
+                4;
+            if (gqa_heads == 4) {
+                try self.ctx.dispatch("attention_gqa4_split_fp32", &.{ s.q, layer.keys, layer.values, layer.sink.buffer, s.attention_scores }, ap, @as(usize, c.num_key_value_heads) * ap.k * 64, 64);
+            } else if (gqa_heads == 2) {
+                try self.ctx.dispatch("attention_gqa2_split_fp32", &.{ s.q, layer.keys, layer.values, layer.sink.buffer, s.attention_scores }, ap, @as(usize, c.num_key_value_heads) * ap.k * 128, 128);
+            } else {
+                try self.ctx.dispatch("attention_gqa8_split_fp32", &.{ s.q, layer.keys, layer.values, layer.sink.buffer, s.attention_scores }, ap, @as(usize, c.num_key_value_heads) * ap.k * 32, 32);
+            }
+            try self.ctx.dispatch("attention_gqa_merge_fast", &.{ s.attention_scores, s.attention }, ap, @as(usize, c.num_attention_heads) * 128, 128);
+        } else if (self.mlx_attention and c.head_dim == 128 and c.num_attention_heads / c.num_key_value_heads <= 32) {
             if (length >= 1024) {
                 // MLX's applegpu_g15d GQA8 schedule changes at 16K and 64K.
                 ap.k = if (layer.kv_bf16 and self.bf16_blocks != 0) self.bf16_blocks else resident.certified.mlxLargeDeviceBlocks(length);
@@ -1015,7 +1109,7 @@ pub const Model = struct {
             if (aligned and self.prepared_inputs and self.prepared_fused_norm) {
                 const prepared = self.quant_prepared orelse return error.PreparedInputsNotPrepared;
                 try self.ctx.dispatch("residual_norm_aligned_prepared", &.{ layer.post_norm.buffer, s.x, s.projection, s.norm, prepared }, np, norm_threads, norm_threads);
-            } else try self.ctx.dispatch(if (aligned) "residual_norm_aligned" else "residual_norm", &.{ layer.post_norm.buffer, s.x, s.projection, s.norm }, np, norm_threads, norm_threads);
+            } else try self.ctx.dispatch(if (self.fast_decode and aligned) "residual_norm_aligned_fast" else if (aligned) "residual_norm_aligned" else "residual_norm", &.{ layer.post_norm.buffer, s.x, s.projection, s.norm }, np, norm_threads, norm_threads);
         } else {
             try self.add(s.x, s.projection, 1);
             try self.norm(layer.post_norm, s.x, s.norm, 1, c.hidden_size);
@@ -1023,19 +1117,25 @@ pub const Model = struct {
         try self.trace(i, "residual", s.x, c.hidden_size);
         try self.trace(i, "post_norm", s.norm, c.hidden_size);
     }
-    fn encodeMlp(self: *Model, layer: Layer, i: usize) !void {
+    fn encodeMlp(self: *Model, layer: Layer, i: usize, next_norm: ?Weight) !void {
         const c = self.cfg;
         const s = self.scratch;
         if (layer.dense != null) {
-            try self.fusedMLP(layer, 0, 0, c.intermediate_size);
+            try self.fusedMLP(layer, 0, 0, c.intermediate_size, next_norm);
         } else {
             try self.matvec(layer.router.?, s.norm, s.router);
             try self.trace(i, "router", s.router, c.num_experts);
-            const route_kernel: [:0]const u8 = if (c.num_experts <= resident.certified.cached_router_experts) "route_topk_cached" else "route_topk";
-            try self.ctx.dispatch(route_kernel, &.{ s.router, layer.bias.?, s.route_ids, s.route_weights, s.route_error }, .{ .n = c.num_experts_per_tok, .m = c.num_experts }, 32, 32);
+            const route_kernel: [:0]const u8 = if (self.fast_decode and c.num_experts == 256)
+                "route_topk_fast"
+            else if (c.num_experts <= resident.certified.cached_router_experts)
+                "route_topk_cached"
+            else
+                "route_topk";
+            const route_threads: usize = if (std.mem.eql(u8, route_kernel, "route_topk_fast")) 256 else 32;
+            try self.ctx.dispatch(route_kernel, &.{ s.router, layer.bias.?, s.route_ids, s.route_weights, s.route_error }, .{ .n = c.num_experts_per_tok, .m = c.num_experts }, route_threads, route_threads);
             try self.trace(i, "route_ids", s.route_ids, c.num_experts_per_tok);
             try self.trace(i, "route_weights", s.route_weights, c.num_experts_per_tok);
-            try self.fusedMLP(layer, c.num_experts_per_tok, c.num_experts, @max(c.moe_intermediate_size, c.shared_expert_intermediate_size));
+            try self.fusedMLP(layer, c.num_experts_per_tok, c.num_experts, @max(c.moe_intermediate_size, c.shared_expert_intermediate_size), next_norm);
         }
         try self.trace(i, "output", s.x, c.hidden_size);
     }
@@ -1049,6 +1149,7 @@ pub const Model = struct {
         }
         for ([_]u32{ self.head_row_tile, self.qkv_row_tile, self.gate_row_tile, self.projection_row_tile, self.down_row_tile }) |tile|
             if (tile != 0 and !resident.certified.validRowTile(tile)) return error.InvalidStagedRowTile;
+        if (self.fast_decode and (self.prepared_inputs or self.kv_bf16 or !self.mlx_attention or self.resident_execution != null or self.attention_chunk != 0)) return error.ConflictingAttentionMode;
         if (self.prepared_fused_norm and (!self.prepared_inputs or self.cfg.hidden_size != 2048)) return error.InvalidPreparedNorm;
         if (self.prepared_fused_gate and !self.prepared_inputs) return error.InvalidPreparedGate;
         if (self.prepared_inputs and (self.quant_prepared == null or self.activation_prepared == null or !self.mlx_attention or self.parallel_down or self.resident_execution != null or self.batch != null)) return error.InvalidPreparedExecution;
@@ -1056,6 +1157,7 @@ pub const Model = struct {
         if (token >= self.cfg.vocab_size) return error.InvalidToken;
         if (self.position >= self.context) return error.ContextExhausted;
         errdefer self.failed = true;
+        errdefer if (self.fast_decode) self.ctx.finishFast(false) catch {};
         if (self.resident_execution) |execution| return self.forwardResident(execution, token);
         const c = self.cfg;
         const s = self.scratch;
@@ -1071,19 +1173,41 @@ pub const Model = struct {
             try self.ctx.dispatch("embedding", &.{ self.embedding.buffer, s.x }, ep, c.hidden_size, 128);
         }
         try self.trace(0, "embedding", s.x, c.hidden_size);
+        const fused_norm = self.fast_decode and c.hidden_size == resident.certified.aligned_norm_dim;
+        if (fused_norm and self.layers.len > 0)
+            try self.norm(self.layers[0].input_norm, s.x, s.norm, 1, c.hidden_size);
         for (self.layers, 0..) |layer, i| {
-            try self.encodeInput(layer, i);
+            try self.encodeInput(layer, i, fused_norm);
             try self.encodeAttention(layer, i);
             try self.matvecTiled(layer.o, s.attention, s.projection, if (self.projection_row_tile == 0) self.staged_row_tile else self.projection_row_tile);
             try self.trace(i, "projection", s.projection, c.hidden_size);
             try self.encodePostNorm(layer, i);
-            try self.encodeMlp(layer, i);
+            const next_norm: ?Weight = if (!fused_norm)
+                null
+            else if (i + 1 < self.layers.len)
+                self.layers[i + 1].input_norm
+            else if (emit_logits)
+                self.final_norm
+            else
+                null;
+            try self.encodeMlp(layer, i, next_norm);
+            const do_flush = switch (self.fast_flush_mode) {
+                1 => i == 2,
+                2 => i == 2 or i == 16 or i == 32,
+                3 => false,
+                else => i == 1 or i == 12 or i == 28,
+            };
+            if (self.fast_decode and self.trace_position == null and do_flush and i + 1 < self.layers.len) {
+                try self.ctx.flushAsync();
+                try self.store.resident(self.ctx);
+            }
         }
         if (emit_logits) {
-            try self.norm(self.final_norm, s.x, s.norm, 1, c.hidden_size);
+            if (!fused_norm or self.layers.len == 0)
+                try self.norm(self.final_norm, s.x, s.norm, 1, c.hidden_size);
             try self.matvecTiled(self.head, s.norm, s.logits, if (self.head_row_tile == 0) self.staged_row_tile else self.head_row_tile);
         }
-        try self.ctx.finish();
+        if (self.fast_decode) try self.ctx.finishFast(true) else try self.ctx.finish();
         const after = self.ctx.stats();
         self.last_execution = .{ .submissions = after.submissions - before.submissions, .dispatches = after.dispatches - before.dispatches, .barriers = after.barriers - before.barriers, .gpu_seconds = after.gpu_seconds - before.gpu_seconds };
         if (s.route_error.structs(u32)[0] != 0) return error.NonFiniteLogits;

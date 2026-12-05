@@ -7,6 +7,7 @@ const metal = @import("weights").metal;
 extern fn fm_open([*:0]const u8) ?*anyopaque;
 extern fn fm_error() [*:0]const u8;
 extern fn fm_dispatch(*anyopaque, [*:0]const u8, [*]const *anyopaque, usize, *const anyopaque, usize, usize, usize) c_int;
+extern fn fm_dispatch_indirect(*anyopaque, [*:0]const u8, [*]const *anyopaque, usize, *const anyopaque, usize, *anyopaque, usize, usize) c_int;
 
 /// Mirror of MK in src/mega/kernels.metal.
 pub const Params = extern struct {
@@ -155,6 +156,8 @@ pub const flag_round_out: u32 = 16;
 pub const flag_bias16: u32 = 32;
 /// mk_relative_long_merge_*: keep host-specified `p.taps` instead of recomputing dense taps.
 pub const flag_fixed_taps: u32 = 128;
+/// Verify MMA kernels: row0 + 8 fits in state capacity (and input is FP32), so 8-row hardware simdgroup_load(A) is in-bounds.
+pub const flag_rows8_pad: u32 = 256;
 
 comptime {
     if (@sizeOf(ExpertParams) != 96) @compileError("ExpertParams must match MKExpert in inkling_ops.metal");
@@ -169,7 +172,7 @@ pub const lfm_source = @embedFile("kernels.metal") ++ "\n" ++ @embedFile("fused.
 pub const source = @embedFile("kernels.metal") ++ "\n" ++ @embedFile("inkling_plan.metal") ++ "\n" ++ @embedFile("inkling_ops.metal") ++ "\n" ++ @embedFile("inkling_long.metal") ++ "\n" ++ @embedFile("inkling_lsa.metal") ++ "\n" ++ @embedFile("inkling_tiles.metal") ++ "\n" ++ @embedFile("fused.metal") ++ "\n" ++ @embedFile("inkling_fast.metal") ++ "\n" ++ @embedFile("decode.metal") ++ "\n" ++ @embedFile("prefill.metal") ++ "\n" ++ @embedFile("mlx.metal") ++
     // second climb: prefill in MLX arithmetic, decode, then exact prefill on the matrix units
     // (exact2.metal uses mk_mlx_sb, so it stays after mlx.metal)
-    "\n" ++ @embedFile("mlx2.metal") ++ "\n" ++ @embedFile("decode2.metal") ++ "\n" ++ @embedFile("exact2.metal") ++ "\n" ++ @embedFile("dflash2.metal") ++ "\n" ++ @embedFile("inkling_vision.metal");
+    "\n" ++ @embedFile("mlx2.metal") ++ "\n" ++ @embedFile("decode2.metal") ++ "\n" ++ @embedFile("exact2.metal") ++ "\n" ++ @embedFile("qwen4.metal") ++ "\n" ++ @embedFile("dflash2.metal") ++ "\n" ++ @embedFile("inkling_vision.metal");
 
 pub fn openSource(src: [:0]const u8) !metal.Context {
     const handle = fm_open(src) orelse {
@@ -210,6 +213,22 @@ pub fn dispatch(ctx: metal.Context, kernel: [:0]const u8, buffers: []const metal
     }
 }
 
+pub fn dispatchIndirect(ctx: metal.Context, kernel: [:0]const u8, buffers: []const metal.Buffer, p: anytype, indirect_buf: metal.Buffer, indirect_off: usize, group: usize) !void {
+    const T = @typeInfo(@TypeOf(p)).pointer.child;
+    comptime if (T != Params and T != ParamsX and T != ExpertParams and T != LSAParams) @compileError("unknown parameter block");
+    if (buffers.len > 8 or group == 0 or indirect_off % 4 != 0) return error.InvalidDispatch;
+    var handles: [8]*anyopaque = undefined;
+    for (buffers, 0..) |buf, i| handles[i] = buf.handle;
+    const ok = if (ctx.nano_dispatch_flags) |flags|
+        fm_d2_dispatch_indirect(ctx.handle, kernel, &handles, buffers.len, p, @sizeOf(T), indirect_buf.handle, indirect_off, group, flags)
+    else
+        fm_dispatch_indirect(ctx.handle, kernel, &handles, buffers.len, p, @sizeOf(T), indirect_buf.handle, indirect_off, group);
+    if (ok == 0) {
+        std.debug.print("Metal: {s}\n", .{std.mem.span(fm_error())});
+        return error.MetalFailure;
+    }
+}
+
 /// RMSNorm threadgroup: one thread per 4 words, a SIMD multiple, at most 1024.
 /// A function of the group length alone, so every schedule reduces identically.
 pub fn normThreads(n: u32) u32 {
@@ -221,6 +240,7 @@ pub fn normThreads(n: u32) u32 {
 // Asynchronous commits and waits (src/metal.m, fm_d2_*): the gated decode
 // (exec.d2GatedForward) and the measurements of `nano d2-probe`.
 extern fn fm_d2_dispatch(*anyopaque, [*:0]const u8, [*]const *anyopaque, usize, *const anyopaque, usize, usize, usize, c_int) c_int;
+extern fn fm_d2_dispatch_indirect(*anyopaque, [*:0]const u8, [*]const *anyopaque, usize, *const anyopaque, usize, *anyopaque, usize, usize, c_int) c_int;
 extern fn fm_d2_commit(*anyopaque) c_int;
 extern fn fm_d2_flush_async(*anyopaque) c_int;
 extern fn fm_d2_drain(*anyopaque, usize) c_int;
@@ -232,11 +252,23 @@ extern fn fm_d2_signal(*anyopaque, u64) c_int;
 extern fn fm_d2_wait_oldest(*anyopaque, c_int, ?*[4]f64) c_int;
 extern fn fm_d2_spin(*anyopaque, usize, *const volatile u32, u32) c_int;
 extern fn fm_d2_reap(*anyopaque) c_int;
+extern fn fm_d2_can_spin_async(*anyopaque) c_int;
+extern fn fm_d2_commit_and_spin(*anyopaque, *const volatile u32, u32, ?*usize, ?*f64) c_int;
+extern fn fm_d2_retire_prefix(*anyopaque, usize, usize, f64, ?*f64, ?*f64) c_int;
 fn d2check(ok: c_int) !void {
     if (ok == 0) {
         std.debug.print("Metal: {s}\n", .{std.mem.span(fm_error())});
         return error.MetalFailure;
     }
+}
+pub fn canSpinAsync(ctx: metal.Context) bool {
+    return fm_d2_can_spin_async(ctx.handle) != 0;
+}
+pub fn commitAndSpin(ctx: metal.Context, watch: *const volatile u32, target_val: u32, out_count: *usize, out_wake_s: *f64) !void {
+    try d2check(fm_d2_commit_and_spin(ctx.handle, watch, target_val, out_count, out_wake_s));
+}
+pub fn retirePrefix(ctx: metal.Context, count: usize, split_count: usize, wake_s: f64, first_gpu_s: ?*f64, second_gpu_s: ?*f64) !void {
+    try d2check(fm_d2_retire_prefix(ctx.handle, count, split_count, wake_s, first_gpu_s, second_gpu_s));
 }
 pub const d2_barrier: c_int = 1;
 pub const d2_concurrent: c_int = 2;

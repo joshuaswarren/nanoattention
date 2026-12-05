@@ -32,11 +32,12 @@ const usage_format =
     \\Optional eval --logits-from N emits only positions >= N; all inputs still execute.
     \\Staged attention: --attention-chunk 0|128|256|512|1024 (default 0; split attention is experimental).
     \\Experimental: --mlx-attention 1 uses MLX-layout attention and matched FP32 reductions.
+    \\Opt-in: --fast-decode 1 enables vectorized INT4/g32, single-read GQA8/GQA4 attention, fused norm, and async flush.
     \\It requires staged D128 attention and conflicts with --attention-chunk.
     \\Opt-in: --kv-bf16 1 stores global KV as BF16 (sliding KV stays FP32).
     \\It requires --mlx-attention 1 and may change logits/tokens; default is FP32 KV.
     \\Opt-in: --speculative-tokens 1..32 enables greedy history drafts and batched target verification.
-    \\It requires matched staged INT4/g64 projections; 0 disables speculation (default).
+    \\It requires matched staged INT4/g32 or INT4/g64 projections; 0 disables speculation (default).
     \\Optional: --resident-workers N (1..32) selects the Lean-plan single-kernel path.
     \\Tuning: --resident-row-tile 1|2|4|8 (requires resident mode).
     \\Tuning: --staged-row-tile 1|2|4|8 (default 1; nondefault requires staged mode).
@@ -79,6 +80,9 @@ pub fn run(init: std.process.Init, arguments: std.process.Args.Iterator, comptim
         try print("Flint: {d} layers ({d} dense, {d} MoE), hidden={d}, vocab={d}\n", .{ c.num_hidden_layers, dense, c.num_hidden_layers - dense, c.hidden_size, c.vocab_size });
         try print("Attention: {d} query / {d} KV heads, dim={d}; {d} sliding (window={d}), {d} full\n", .{ c.num_attention_heads, c.num_key_value_heads, c.head_dim, sliding, c.sliding_window, c.num_hidden_layers - sliding });
         try print("MoE: {d}/{d} routed experts plus shared; context ceiling={d}\n", .{ c.num_experts_per_tok, c.num_experts, c.max_position_embeddings });
+        if (c.effectiveQuantization()) |q| {
+            try print("Quantization: INT{d} {s}, group_size={d}\n", .{ q.bits, q.mode orelse "affine", q.group_size });
+        }
         return;
     }
     var context: u32 = 2048;
@@ -89,6 +93,7 @@ pub fn run(init: std.process.Init, arguments: std.process.Args.Iterator, comptim
     var logits_from: ?u32 = null;
     var attention_chunk: ?u32 = null;
     var mlx_attention = false;
+    var fast_decode = false;
     var kv_bf16 = false;
     var speculative_tokens: u32 = 0;
     var speculative_query_group: u32 = 2;
@@ -116,6 +121,8 @@ pub fn run(init: std.process.Init, arguments: std.process.Args.Iterator, comptim
         } else if (std.mem.eql(u8, flag, "--mlx-attention")) {
             const enabled = try std.fmt.parseInt(u1, value, 10);
             mlx_attention = enabled != 0;
+        } else if (std.mem.eql(u8, flag, "--fast-decode")) {
+            fast_decode = (try std.fmt.parseInt(u1, value, 10)) != 0;
         } else if (std.mem.eql(u8, flag, "--kv-bf16")) {
             kv_bf16 = (try std.fmt.parseInt(u1, value, 10)) != 0;
         } else if (std.mem.eql(u8, flag, "--speculative-tokens")) {
@@ -154,8 +161,11 @@ pub fn run(init: std.process.Init, arguments: std.process.Args.Iterator, comptim
     if (resident_workers == 0 and resident_row_tile != 1) return error.ResidentTuningRequiresResident;
     if (session_mode and (has_tokens or logits_from != null or trace_position != null)) return error.SessionRequiresJsonlInput;
     if (!session_mode and tokens.items.len == 0) return error.EmptyPrompt;
-    if (mlx_attention and (resident_workers != 0 or attention_chunk != null)) return error.ConflictingAttentionMode;
-    if (kv_bf16 and !mlx_attention) return error.Bf16KvRequiresMatchedStaged;
+    const matched_math = mlx_attention or fast_decode;
+    if (matched_math and (resident_workers != 0 or attention_chunk != null)) return error.ConflictingAttentionMode;
+    if (fast_decode and speculative_tokens != 0) return error.ConflictingAttentionMode;
+    if (kv_bf16 and !matched_math) return error.Bf16KvRequiresMatchedStaged;
+    if (kv_bf16 and fast_decode) return error.ConflictingAttentionMode;
     if (speculative_tokens != 0 and (!mlx_attention or evaluate)) return error.SpeculationRequiresMatchedGeneration;
     if (trace_position != null and (!evaluate or resident_workers != 0)) return error.TraceRequiresStagedEval;
     if (trace_position != null and trace_position.? >= tokens.items.len) return error.InvalidTracePosition;
@@ -163,7 +173,7 @@ pub fn run(init: std.process.Init, arguments: std.process.Args.Iterator, comptim
     if (evaluate and (logits_from orelse 0) >= tokens.items.len) return error.InvalidLogitRange;
     const required: u64 = if (session_mode) 0 else @as(u64, tokens.items.len) + if (evaluate or max_tokens == 0) @as(u64, 0) else if (speculative_tokens != 0) max_tokens else max_tokens - 1;
     if (required > context) return error.ContextExhausted;
-    const ctx = try metal.Context.initMatched(mlx_attention);
+    const ctx = try metal.Context.initMatched(matched_math);
     defer ctx.deinit();
     var model = try Model.initWithKv(init.gpa, ctx, directory, context, kv_bf16);
     defer model.deinit();
@@ -174,7 +184,7 @@ pub fn run(init: std.process.Init, arguments: std.process.Args.Iterator, comptim
         try model.setStagedRowTile(staged_row_tile);
         if (attention_chunk) |chunk| try model.setAttentionChunk(chunk);
     }
-    if (mlx_attention) try model.enableMlxAttention();
+    if (fast_decode) try model.enableFastDecode() else if (mlx_attention) try model.enableMlxAttention();
     model.trace_position = trace_position;
     model.speculative_tokens = speculative_tokens;
     model.batch_query_group = speculative_query_group;

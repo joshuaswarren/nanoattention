@@ -16,10 +16,15 @@ const default_layer_types = blk: {
 pub const Quantization = struct {
     bits: u32 = 4,
     group_size: u32 = 64,
+    mode: ?[]const u8 = null,
 
     pub fn validate(self: Quantization) !void {
         if (!supportedBits(self.bits) or self.group_size == 0)
             return error.UnsupportedQuantization;
+        if (self.mode) |mode| {
+            if (!std.mem.eql(u8, mode, "affine"))
+                return error.UnsupportedQuantization;
+        }
     }
 };
 
@@ -72,6 +77,7 @@ pub const Config = struct {
     output_router_logits: bool = false,
     pad_token_id: u32 = 150001,
     quantization: ?Quantization = null,
+    quantization_config: ?Quantization = null,
     rms_norm_eps: f64 = 1e-6,
     rope_parameters: ?RopeParameters = null,
     rope_theta: f64 = 10000.0,
@@ -138,8 +144,15 @@ pub const Config = struct {
             if (!supportedBits(bits)) return error.UnsupportedQuantization;
         }
         if (self.quantization) |quantization| try quantization.validate();
+        if (self.quantization_config) |quantization| try quantization.validate();
+        if (self.quantization != null and self.quantization_config != null) {
+            const q0 = self.quantization.?;
+            const q1 = self.quantization_config.?;
+            if (q0.bits != q1.bits or q0.group_size != q1.group_size)
+                return error.UnsupportedQuantization;
+        }
         if (self.mlx_export) |export_config| {
-            const quantization = self.quantization orelse return error.UnsupportedQuantization;
+            const quantization = self.effectiveQuantization() orelse return error.UnsupportedQuantization;
             if (export_config.bits != quantization.bits or
                 export_config.routed_expert_bits != quantization.bits or
                 !supportedBits(export_config.embedding_bits) or
@@ -198,10 +211,14 @@ pub const Config = struct {
     pub fn rope(self: Config, layer: usize) bool {
         return layer < self.num_hidden_layers and !contains(self.no_rope_layer_indices, layer);
     }
+
+    pub fn effectiveQuantization(self: Config) ?Quantization {
+        return self.quantization orelse self.quantization_config;
+    }
 };
 
 /// All parsed strings/slices are owned by the returned arena; call deinit().
-/// Unknown fields (including rope_scaling/quantization_config) are rejected.
+/// Unknown fields (including rope_scaling) are rejected.
 pub fn parse(allocator: std.mem.Allocator, bytes: []const u8) !std.json.Parsed(Config) {
     // std.json's typed integer parser also accepts numeric strings. Export
     // metadata is a strict schema: reject such coercions before typed parsing.
@@ -228,13 +245,14 @@ fn validateMetadataTypes(value: std.json.Value) !void {
         try requireType(value, name, .string, true);
     inline for (.{ "attention_sink", "router_expert_bias" }) |name|
         try requireType(value, name, .bool, false);
-    inline for (.{ "quantization", "mlx_export", "rope_parameters" }) |name| {
+    inline for (.{ "quantization", "quantization_config", "mlx_export", "rope_parameters" }) |name| {
         try requireType(value, name, .object, true);
         if (value.object.get(name)) |nested| {
             if (nested != .null) {
-                if (comptime std.mem.eql(u8, name, "quantization")) {
+                if (comptime std.mem.eql(u8, name, "quantization") or std.mem.eql(u8, name, "quantization_config")) {
                     try requireType(nested, "bits", .integer, false);
                     try requireType(nested, "group_size", .integer, false);
+                    try requireType(nested, "mode", .string, true);
                 } else if (comptime std.mem.eql(u8, name, "mlx_export")) {
                     inline for (.{ "bits", "embedding_bits", "routed_expert_bits" }) |field|
                         try requireType(nested, field, .integer, false);
@@ -353,13 +371,43 @@ test "reject unsupported or inconsistent MLX quantization metadata" {
     for (invalid) |json| try std.testing.expectError(error.UnsupportedQuantization, parse(std.testing.allocator, json));
     try std.testing.expectError(error.InvalidLayerTypes, parse(std.testing.allocator, "{\"quantization\":{},\"mlx_export\":{\"full_attention_layers\":[0]}}"));
     try std.testing.expectError(error.InvalidLayerIndex, parse(std.testing.allocator, "{\"quantization\":{},\"mlx_export\":{\"full_attention_layers\":[0,0]}}"));
-    try std.testing.expectError(error.UnknownField, parse(std.testing.allocator, "{\"quantization\":{\"mode\":\"affine\"}}"));
+    try std.testing.expectError(error.UnsupportedQuantization, parse(std.testing.allocator, "{\"quantization\":{\"mode\":\"mxfp4\"}}"));
+    try std.testing.expectError(error.UnsupportedQuantization, parse(std.testing.allocator, "{\"quantization\":{\"mode\":\"nvfp4\"}}"));
+    try std.testing.expectError(error.UnsupportedQuantization, parse(std.testing.allocator, "{\"quantization\":{\"bits\":4,\"group_size\":64},\"quantization_config\":{\"bits\":4,\"group_size\":32}}"));
+    try std.testing.expectError(error.UnknownField, parse(std.testing.allocator, "{\"quantization\":{\"unknown\":1}}"));
     try std.testing.expectError(error.UnknownField, parse(std.testing.allocator, "{\"mlx_export\":{\"unknown\":1}}"));
+    try std.testing.expectError(error.UnexpectedToken, parse(std.testing.allocator, "{\"quantization\":{\"mode\":1}}"));
     try std.testing.expectError(error.UnexpectedToken, parse(std.testing.allocator, "{\"quantization\":{\"bits\":\"4\"}}"));
     try std.testing.expectError(error.UnexpectedToken, parse(std.testing.allocator, "{\"quantization\":{\"bits\":4.0}}"));
     try std.testing.expectError(error.UnexpectedToken, parse(std.testing.allocator, "{\"kv_key_bits\":\"8\"}"));
     try std.testing.expectError(error.UnexpectedToken, parse(std.testing.allocator, "{\"mlx_export\":{\"full_attention_layers\":[\"0\"]}}"));
     try std.testing.expectError(error.UnexpectedToken, parse(std.testing.allocator, "{\"rope_parameters\":{\"rope_theta\":\"10000\"}}"));
+}
+
+test "Flint 1.1 group-32 and affine mode metadata parse cleanly" {
+    const affine_only = try parse(std.testing.allocator, "{\"quantization\":{\"mode\":\"affine\"}}");
+    defer affine_only.deinit();
+    try std.testing.expectEqualStrings("affine", affine_only.value.effectiveQuantization().?.mode.?);
+
+    const flint_1_1 = try parse(std.testing.allocator,
+        \\{"quantization":{"bits":4,"group_size":32},
+        \\"mlx_export":{"bits":4,"embedding_bits":8,"routed_expert_bits":4,"scale_rule":"mse"}}
+    );
+    defer flint_1_1.deinit();
+    try std.testing.expectEqual(@as(u32, 4), flint_1_1.value.effectiveQuantization().?.bits);
+    try std.testing.expectEqual(@as(u32, 32), flint_1_1.value.effectiveQuantization().?.group_size);
+
+    const community_mlx = try parse(std.testing.allocator,
+        \\{"quantization":{"bits":4,"group_size":64,"mode":"affine"},
+        \\"quantization_config":{"bits":4,"group_size":64,"mode":"affine"}}
+    );
+    defer community_mlx.deinit();
+    try std.testing.expectEqual(@as(u32, 64), community_mlx.value.effectiveQuantization().?.group_size);
+    try std.testing.expectEqualStrings("affine", community_mlx.value.quantization_config.?.mode.?);
+
+    const config_only = try parse(std.testing.allocator, "{\"quantization_config\":{\"bits\":4,\"group_size\":32,\"mode\":\"affine\"}}");
+    defer config_only.deinit();
+    try std.testing.expectEqual(@as(u32, 32), config_only.value.effectiveQuantization().?.group_size);
 }
 
 test "reject aliases that would silently change inference" {

@@ -1,0 +1,414 @@
+{
+  "hardware": {
+    "chip": "Apple M3 Ultra",
+    "gpu_cores": 60,
+    "unified_memory_gib": 256
+  },
+  "build": {
+    "zig": "0.17.0",
+    "lean": "4.36.0",
+    "optimization": "ReleaseFast",
+    "activation_and_kv_dtype": "FP32"
+  },
+  "checkpoint": {
+    "model": "RecursiveSI/flint-v1.1-int4",
+    "format": "affine INT4 (group_size=32)",
+    "mapped_bytes": 25053940400,
+    "shards": 5,
+    "weights_included": false
+  },
+  "execution": {
+    "mode": "staged",
+    "resident_workers": 0,
+    "resident_row_tile": 1,
+    "staged_row_tile": 2,
+    "attention_chunk": 0
+  },
+  "workload": {
+    "prompt_tokens": 21,
+    "decode_tokens": 64,
+    "repeats": 3,
+    "warmup_decode_tokens": 8,
+    "input_sha256": "1359d1f4e88958d7eb149aad85a23eb2a0b8d861a8ab61098793d639cc789ce0",
+    "decode_protocol": "Identical teacher-forced code token IDs; fresh KV cache each run; GPU completion and synchronous CPU greedy readback per token.",
+    "excluded": "Model loading, cache reset/creation, dtype conversion, warmup.",
+    "prefill_note": "Native serial per-token; MLX batched prompt."
+  },
+  "engines": {
+    "zig_fp32": {
+      "median_prefill_seconds": 0.162511,
+      "median_decode_seconds": 0.563804,
+      "prefill_tokens_per_second": 129.22202189390256,
+      "decode_tokens_per_second": 113.5146256500486,
+      "prefill_run_seconds": [
+        0.167731,
+        0.162162,
+        0.162511
+      ],
+      "decode_run_seconds": [
+        0.55758,
+        0.56463,
+        0.563804
+      ],
+      "checksums": [
+        182381,
+        182381,
+        182381
+      ],
+      "submissions_per_token": [
+        1,
+        1,
+        1
+      ],
+      "dispatches_per_token": [
+        489,
+        489,
+        489
+      ],
+      "prefill_gpu_seconds": [
+        0.148304084,
+        0.143868457,
+        0.14448325
+      ],
+      "decode_gpu_seconds": [
+        0.502496082,
+        0.505973207,
+        0.504634668
+      ]
+    },
+    "zig_fp32_mlx_attention": {
+      "attention_implementation": "mlx_layout_adaptive_stripes",
+      "median_prefill_seconds": 0.148168,
+      "median_decode_seconds": 0.475113,
+      "prefill_tokens_per_second": 141.731008044922,
+      "decode_tokens_per_second": 134.70479654313814,
+      "prefill_run_seconds": [
+        0.148168,
+        0.150458,
+        0.14605
+      ],
+      "decode_run_seconds": [
+        0.529073,
+        0.475113,
+        0.471159
+      ],
+      "checksums": [
+        182381,
+        182381,
+        182381
+      ],
+      "submissions_per_token": [
+        1,
+        1,
+        1
+      ],
+      "dispatches_per_token": [
+        489,
+        489,
+        489
+      ],
+      "prefill_gpu_seconds": [
+        0.135012958,
+        0.139674249,
+        0.135770875
+      ],
+      "decode_gpu_seconds": [
+        0.489752459,
+        0.421899418,
+        0.423937749
+      ]
+    },
+    "mlx_fp32": {
+      "median_prefill_seconds": 0.04294716566801071,
+      "median_decode_seconds": 0.699177541770041,
+      "prefill_tokens_per_second": 488.9728966594388,
+      "decode_tokens_per_second": 91.5361209085425,
+      "prefill_run_seconds": [
+        0.042539707850664854,
+        0.04326787497848272,
+        0.04294716566801071
+      ],
+      "decode_run_seconds": [
+        0.7020619581453502,
+        0.699177541770041,
+        0.6961282091215253
+      ],
+      "checksums": [
+        182381,
+        182381,
+        182381
+      ]
+    },
+    "mlx_bf16": {
+      "median_prefill_seconds": 0.033925124909728765,
+      "median_decode_seconds": 0.7840159586630762,
+      "prefill_tokens_per_second": 619.0102484774579,
+      "decode_tokens_per_second": 81.63099142667251,
+      "prefill_run_seconds": [
+        0.03547691600397229,
+        0.033925124909728765,
+        0.0337221659719944
+      ],
+      "decode_run_seconds": [
+        0.7840159586630762,
+        0.7814242080785334,
+        0.8573932503350079
+      ],
+      "checksums": [
+        186874,
+        186874,
+        186874
+      ]
+    },
+    "mlx_fp32_second_run": {
+      "median_prefill_seconds": 0.04398691700771451,
+      "median_decode_seconds": 0.7000615419819951,
+      "prefill_tokens_per_second": 477.4146821046126,
+      "decode_tokens_per_second": 91.42053399877524
+    },
+    "mlx_bf16_second_run": {
+      "median_prefill_seconds": 0.03400720935314894,
+      "median_decode_seconds": 0.7406965410336852,
+      "prefill_tokens_per_second": 617.5161208296993,
+      "decode_tokens_per_second": 86.40515576147321
+    },
+    "zig_fp32_fast_decode": {
+      "median_prefill_seconds": 0.130786,
+      "median_decode_seconds": 0.41646,
+      "prefill_tokens_per_second": 160.56764485495387,
+      "decode_tokens_per_second": 153.67622340680978,
+      "prefill_run_seconds": [
+        0.130786,
+        0.128311,
+        0.132161
+      ],
+      "decode_run_seconds": [
+        0.413516,
+        0.41646,
+        0.419693
+      ],
+      "checksums": [
+        182381,
+        182381,
+        182381
+      ],
+      "attention_implementation": "mlx_layout_adaptive_stripes",
+      "fast_decode": true,
+      "attention_chunk": [
+        0,
+        0,
+        0
+      ],
+      "submissions_per_token": [
+        4,
+        4,
+        4
+      ],
+      "dispatches_per_token": [
+        538,
+        538,
+        538
+      ],
+      "prefill_gpu_seconds": [
+        0.118665078,
+        0.118396291,
+        0.118517252
+      ],
+      "decode_gpu_seconds": [
+        0.380955209,
+        0.381449962,
+        0.382762584
+      ],
+      "paired_mlx_fp32_decode_tokens_per_second": 90.86348171408586,
+      "paired_mlx_bf16_decode_tokens_per_second": 87.75844035646233
+    }
+  },
+  "ratios": {
+    "zig_fp32_staged_decode_speedup_over_mlx_fp32": 1.2401074518273036,
+    "zig_fp32_staged_decode_speedup_over_mlx_bf16": 1.3905824695516105,
+    "zig_fp32_mlx_attention_decode_speedup_over_mlx_fp32": 1.4734632434431283,
+    "zig_fp32_mlx_attention_decode_speedup_over_mlx_bf16": 1.558990263439824,
+    "zig_fp32_fast_decode_decode_speedup_over_mlx_fp32": 1.691286978088432,
+    "zig_fp32_fast_decode_decode_speedup_over_mlx_bf16": 1.7511275585869435
+  },
+  "standalone_verification": {
+    "zig_build_test": "passed",
+    "lean_proof_and_binding_check": "passed",
+    "synthetic_checkpoint_cases_passed": 9,
+    "synthetic_max_absolute_logit_error_staged": 1.03e-05,
+    "synthetic_max_absolute_logit_error_resident": 8.79e-06,
+    "speculative_1k_prefix_exact_tokens": true,
+    "speculative_1k_prefix_exact_batch_row_bits": true,
+    "speculative_1k_prefix_exact_final_logit_bits": true
+  },
+  "full_checkpoint_parity": {
+    "scope": "Real RecursiveSI/flint-v1.1-int4 checkpoint evaluated after ReleaseFast build.",
+    "reference": "unsteered FP32 MLX",
+    "allclose_rtol": 0.002,
+    "allclose_atol": 0.002,
+    "results": {
+      "default_staged": {
+        "attention_implementation": "staged_default",
+        "prompt_tokens": 12,
+        "generated_tokens": 16,
+        "evaluated_positions": 27,
+        "greedy_decode_agreement": 16,
+        "max_absolute_logit_error": 0.0001983642578125,
+        "rms_logit_error": 1.5889159840298817e-05,
+        "top1_agreement": 27
+      },
+      "default_mlx_attention": {
+        "attention_implementation": "mlx_layout_adaptive_stripes",
+        "prompt_tokens": 12,
+        "generated_tokens": 16,
+        "evaluated_positions": 27,
+        "greedy_decode_agreement": 16,
+        "max_absolute_logit_error": 0.0001983642578125,
+        "rms_logit_error": 1.4958078281779308e-05,
+        "top1_agreement": 27
+      },
+      "coding_staged": {
+        "attention_implementation": "staged_default",
+        "prompt_tokens": 21,
+        "generated_tokens": 16,
+        "evaluated_positions": 36,
+        "greedy_decode_agreement": 16,
+        "max_absolute_logit_error": 0.00023651123046875,
+        "rms_logit_error": 2.2741343855159357e-05,
+        "top1_agreement": 36
+      },
+      "default_fast_decode": {
+        "attention_implementation": "mlx_layout_adaptive_stripes",
+        "fast_decode": true,
+        "prompt_tokens": 12,
+        "generated_tokens": 16,
+        "evaluated_positions": 27,
+        "greedy_decode_agreement": 16,
+        "max_absolute_logit_error": 0.0001983642578125,
+        "rms_logit_error": 1.5280023944796994e-05,
+        "top1_agreement": 27
+      },
+      "context_1k_fast_decode": {
+        "attention_implementation": "mlx_layout_adaptive_stripes",
+        "fast_decode": true,
+        "reference_prefill_mode": "sequential",
+        "mlx_prefill_chunk_size": 1,
+        "prompt_tokens": 1024,
+        "generated_tokens": 16,
+        "evaluated_positions": 16,
+        "greedy_decode_agreement": 16,
+        "max_absolute_logit_error": 0.00018310546875,
+        "rms_logit_error": 1.345733198832022e-05,
+        "top1_agreement": 16
+      }
+    }
+  },
+  "comparison_limits": "Local short-context teacher-forced benchmark only. Prefill is serial natively and batched in MLX; not a long-context, quality, or server throughput evaluation.",
+  "context_scaling": [
+    {
+      "label": "1K",
+      "prompt_tokens": 1024,
+      "decode_tokens": 64,
+      "repeats": 3,
+      "reuse_prefill": true,
+      "zig_fp32_fast_decode_tok_s": 134.31777066080144,
+      "zig_fp32_fast_decode_run_tok_s": [
+        134.3178,
+        127.7945,
+        138.5284
+      ],
+      "zig_fp32_fast_decode_gpu_tok_s": 152.95224686743103,
+      "mlx_fp32_tok_s": 79.75168980256781,
+      "mlx_bf16_tok_s": 81.72659339157765,
+      "speedup_over_mlx_fp32": 1.6841996827066195,
+      "speedup_over_mlx_bf16": 1.6435014000552186,
+      "checksums": {
+        "zig_fp32_fast_decode": [
+          204979,
+          204979,
+          204979
+        ],
+        "mlx_fp32": [
+          204979,
+          204979,
+          204979
+        ],
+        "mlx_bf16": [
+          241193,
+          241193,
+          241193
+        ]
+      }
+    },
+    {
+      "label": "4K",
+      "prompt_tokens": 4096,
+      "decode_tokens": 64,
+      "repeats": 3,
+      "reuse_prefill": true,
+      "zig_fp32_fast_decode_tok_s": 131.4816336592982,
+      "zig_fp32_fast_decode_run_tok_s": [
+        133.432,
+        129.3648,
+        131.4816
+      ],
+      "zig_fp32_fast_decode_gpu_tok_s": 144.41941698571867,
+      "mlx_fp32_tok_s": 78.88214948983313,
+      "mlx_bf16_tok_s": 81.26809979069213,
+      "speedup_over_mlx_fp32": 1.666810989680808,
+      "speedup_over_mlx_bf16": 1.6178750825715402,
+      "checksums": {
+        "zig_fp32_fast_decode": [
+          193013,
+          193013,
+          193013
+        ],
+        "mlx_fp32": [
+          193013,
+          193013,
+          193013
+        ],
+        "mlx_bf16": [
+          193013,
+          193013,
+          193013
+        ]
+      }
+    },
+    {
+      "label": "8K",
+      "prompt_tokens": 8192,
+      "decode_tokens": 64,
+      "repeats": 3,
+      "reuse_prefill": true,
+      "zig_fp32_fast_decode_tok_s": 125.57883996546582,
+      "zig_fp32_fast_decode_run_tok_s": [
+        125.5788,
+        124.518,
+        126.7407
+      ],
+      "zig_fp32_fast_decode_gpu_tok_s": 137.28544965575244,
+      "mlx_fp32_tok_s": 70.12068563508105,
+      "mlx_bf16_tok_s": 79.76782577555501,
+      "speedup_over_mlx_fp32": 1.790895779584895,
+      "speedup_over_mlx_bf16": 1.5743044108888031,
+      "checksums": {
+        "zig_fp32_fast_decode": [
+          204063,
+          204063,
+          204063
+        ],
+        "mlx_fp32": [
+          193013,
+          193013,
+          193013
+        ],
+        "mlx_bf16": [
+          193013,
+          193013,
+          193013
+        ]
+      }
+    }
+  ]
+}

@@ -8,7 +8,7 @@ const plan = @import("resident_plan.zig");
 const rows = 5;
 const guards = 64;
 const sentinel: u32 = 0x7fc12345;
-const Kind = enum { int4_g64, int4_generic_g32, fp32, fp16, bf16 };
+const Kind = enum { int4_g64, int4_g32, int4_generic_g16, fp32, fp16, bf16 };
 const kernels = struct {
     const qmatvec = [_][:0]const u8{ "staged_qmatvec_t1", "staged_qmatvec_t2", "staged_qmatvec_t4", "staged_qmatvec_t8" };
     const qmatvec_fixed = [_][:0]const u8{ "staged_qmatvec_fixed_t1", "staged_qmatvec_fixed_t2", "staged_qmatvec_fixed_t4", "staged_qmatvec_fixed_t8" };
@@ -33,29 +33,34 @@ fn checkFixed(matched: bool) !void {
     defer ctx.deinit();
     // All supported widths, plus two generic-loop fallbacks (including a
     // non-uniform number of 16-element segments per lane at K=1088).
-    for ([_]u32{ 512, 1024, 2048, 4096, 6144, 128, 1088 }) |cols| {
-        for ([_]u32{ 0, 1, 2 }) |affine_dtype| {
-            const fixture = try Fixture.init(ctx, cols, .int4_g64, affine_dtype);
-            defer fixture.deinit();
-            try checkMatvecQkv(ctx, fixture, true);
-            try checkRoutes(ctx, fixture, false);
+    for ([_]Kind{ .int4_g64, .int4_g32 }) |fast_kind| {
+        for ([_]u32{ 512, 1024, 2048, 4096, 6144, 128, 1088 }) |cols| {
+            for ([_]u32{ 0, 1, 2 }) |affine_dtype| {
+                const fixture = try Fixture.init(ctx, cols, fast_kind, affine_dtype);
+                defer fixture.deinit();
+                try checkMatvecQkv(ctx, fixture, true);
+                try checkRoutes(ctx, fixture, .none);
+            }
         }
     }
     // A supported K must not select the fixed INT4 path for other dtypes or
     // quantization groups. K=128 also tests those fallback combinations.
     for ([_]u32{ 512, 128 }) |cols| {
-        for ([_]Kind{ .int4_generic_g32, .fp32, .fp16, .bf16 }) |kind| {
+        for ([_]Kind{ .int4_generic_g16, .fp32, .fp16, .bf16 }) |kind| {
             const fixture = try Fixture.init(ctx, cols, kind, 0);
             defer fixture.deinit();
             try checkMatvecQkv(ctx, fixture, false);
-            try checkRoutes(ctx, fixture, false);
+            try checkRoutes(ctx, fixture, .none);
         }
     }
-    // Different up widths force the original separate-dot fallback while gate
-    // and down remain supported shapes. Covers selected and shared experts.
+    // Different up widths or group sizes force the original separate-dot
+    // fallback while gate and down remain supported shapes.
     const fixture = try Fixture.init(ctx, 512, .int4_g64, 0);
     defer fixture.deinit();
-    try checkRoutes(ctx, fixture, true);
+    try checkRoutes(ctx, fixture, .mismatched_cols);
+    const g32_fixture = try Fixture.init(ctx, 512, .int4_g32, 0);
+    defer g32_fixture.deinit();
+    try checkRoutes(ctx, g32_fixture, .mismatched_group);
 }
 
 fn writeFloat(buffer: metal.Buffer, index: usize, dtype: u32, value: f32) void {
@@ -73,8 +78,11 @@ fn writeFloat(buffer: metal.Buffer, index: usize, dtype: u32, value: f32) void {
     }
 }
 
+const RouteMismatch = enum { none, mismatched_cols, mismatched_group };
+
 const Fixture = struct {
     cols: u32,
+    group_size: u32,
     affine_dtype: u32,
     quantized: metal.Buffer,
     floating: metal.Buffer,
@@ -85,8 +93,12 @@ const Fixture = struct {
 
     fn init(ctx: metal.Context, cols: u32, kind: Kind, affine_dtype: u32) !Fixture {
         const elements: usize = rows * cols;
-        const is_quantized = kind == .int4_g64 or kind == .int4_generic_g32;
-        const group_size: u32 = if (kind == .int4_generic_g32) 32 else 64;
+        const is_quantized = kind == .int4_g64 or kind == .int4_g32 or kind == .int4_generic_g16;
+        const group_size: u32 = switch (kind) {
+            .int4_g32 => 32,
+            .int4_generic_g16 => 16,
+            else => 64,
+        };
         const groups = elements / group_size;
         const quantized = try ctx.alloc(1 + 3 * elements / 8);
         errdefer quantized.deinit();
@@ -107,7 +119,7 @@ const Fixture = struct {
         for (x.floats(), 0..) |*value, col|
             value.* = @as(f32, @floatFromInt((col * 5 + col / 19) % 47)) / 29 - 0.8;
         const dtype: u32 = switch (kind) {
-            .int4_g64, .int4_generic_g32 => 3,
+            .int4_g64, .int4_g32, .int4_generic_g16 => 3,
             .fp32 => 0,
             .fp16 => 1,
             .bf16 => 2,
@@ -142,10 +154,10 @@ const Fixture = struct {
                 .group_size = if (is_quantized) group_size else 0,
                 .scale_dtype = affine_dtype,
                 .bias_dtype = affine_dtype,
-                .reserved = if (kind == .int4_g64) 1 else 0,
+                .reserved = if (kind == .int4_g64 or kind == .int4_g32) 1 else 0,
             };
         }
-        return .{ .cols = cols, .affine_dtype = affine_dtype, .quantized = quantized, .floating = floating, .scales = scales, .biases = biases, .x = x, .matrices = matrices };
+        return .{ .cols = cols, .group_size = group_size, .affine_dtype = affine_dtype, .quantized = quantized, .floating = floating, .scales = scales, .biases = biases, .x = x, .matrices = matrices };
     }
 
     fn deinit(self: Fixture) void {
@@ -202,7 +214,7 @@ fn checkMatvecQkv(ctx: metal.Context, fixture: Fixture, qmatvec: bool) !void {
         if (qmatvec) {
             poison(reference[0]);
             poison(actual[0]);
-            const p: metal.Params = .{ .offset = 4, .scale_offset = 4, .bias_offset = 8, .n = fixture.cols, .m = rows, .k = 64, .bits = 4, .dtype = 3, .scale_dtype = fixture.affine_dtype, .bias_dtype = fixture.affine_dtype };
+            const p: metal.Params = .{ .offset = 4, .scale_offset = 4, .bias_offset = 8, .n = fixture.cols, .m = rows, .k = fixture.group_size, .bits = 4, .dtype = 3, .scale_dtype = fixture.affine_dtype, .bias_dtype = fixture.affine_dtype };
             const threads = ((rows + tile - 1) / tile + 1) * 32;
             try ctx.dispatch(kernels.qmatvec[ti], &.{ fixture.quantized, fixture.scales, fixture.biases, fixture.x, reference[0] }, p, threads, 32);
             try ctx.dispatch(kernels.qmatvec_fixed[ti], &.{ fixture.quantized, fixture.scales, fixture.biases, fixture.x, actual[0] }, p, threads, 32);
@@ -220,12 +232,16 @@ fn checkMatvecQkv(ctx: metal.Context, fixture: Fixture, qmatvec: bool) !void {
     }
 }
 
-fn checkRoutes(ctx: metal.Context, fixture: Fixture, mismatched_up: bool) !void {
+fn checkRoutes(ctx: metal.Context, fixture: Fixture, mismatch: RouteMismatch) !void {
     const experts = try ctx.alloc(3 * @sizeOf(metal.MLP) / 4);
     defer experts.deinit();
     for (experts.structs(metal.MLP), 0..) |*expert, i| {
         var up = fixture.matrices[(i + 1) % 3];
-        if (mismatched_up) up.cols = 128;
+        switch (mismatch) {
+            .none => {},
+            .mismatched_cols => up.cols = 128,
+            .mismatched_group => up.group_size = 64,
+        }
         expert.* = .{ .gate = fixture.matrices[i], .up = up, .down = fixture.matrices[(i + 2) % 3] };
     }
     const ids = try ctx.alloc(2);

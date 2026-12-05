@@ -24,6 +24,7 @@ constant uint MK_FAST_TRIG = 4u;
 constant uint MK_ROUND_OUT = 16u;
 constant uint MK_BIAS16 = 32u;
 constant uint MK_FIXED_TAPS = 128u;
+constant uint MK_ROWS8_PAD = 256u;
 
 inline float mk_load(device const uchar *base, ulong offset, uint dtype, ulong i) {
     if (dtype == 0) {
@@ -223,7 +224,7 @@ kernel void mk_linear_q4_static_##K(device const uchar *w [[buffer(0)]], device 
         uint i [[thread_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) { \
     mk_q4_tile<2, 1, K>(w, s, b, arena, p, i / 32, lane); \
 }
-MK_Q4_STATIC(2048) MK_Q4_STATIC(7680) MK_Q4_STATIC(8192)
+MK_Q4_STATIC(256) MK_Q4_STATIC(512) MK_Q4_STATIC(2048) MK_Q4_STATIC(4096) MK_Q4_STATIC(7680) MK_Q4_STATIC(8192)
 
 // Any affine width/group and dense F32/F16/BF16: lane-strided columns, one
 // SIMD per (row, token). Reference for shapes outside the 4-bit fast form.
@@ -236,15 +237,38 @@ kernel void mk_linear_generic(device const uchar *w [[buffer(0)]], device const 
     if (row >= p.m) return;
     device const float *x = arena + p.x + (p.row0 + t) * p.xs;
     float acc = 0;
-    for (uint col = lane; col < p.n; col += 32) {
-        ulong index = ulong(row) * p.n + col;
-        float wv;
-        if (p.bits == 0) wv = mk_load(w, p.w, p.dtype, index);
-        else {
-            ulong group = index / p.group;
-            wv = mk_code(w, p.w, p.bits, index) * mk_load(s, p.s, p.sdtype, group) + mk_load(b, p.b, p.bdtype, group);
+    if (p.bits == 0u && p.dtype == 2u && ((p.n & 3u) == 0u) && ((p.x & 3u) == 0u) && ((p.xs & 3u) == 0u)) {
+        const ulong row_off = p.w + ulong(row) * p.n * 2ul;
+        const device float4 *xp4 = reinterpret_cast<const device float4 *>(x);
+        const uint n4 = p.n / 4u;
+        if ((row_off & 7ul) == 0ul) {
+            const device ushort4 *wp = reinterpret_cast<const device ushort4 *>(w + row_off);
+            for (uint j4 = lane; j4 < n4; j4 += 32u) {
+                const ushort4 h = wp[j4];
+                const float4 wv = float4(as_type<float>(uint(h.x) << 16), as_type<float>(uint(h.y) << 16),
+                                         as_type<float>(uint(h.z) << 16), as_type<float>(uint(h.w) << 16));
+                acc += dot(wv, xp4[j4]);
+            }
+        } else {
+            for (uint j4 = lane; j4 < n4; j4 += 32u) {
+                const uint c0 = mk_word(w, row_off, ulong(j4) * 2ul);
+                const uint c1 = mk_word(w, row_off, ulong(j4) * 2ul + 1ul);
+                const float4 wv = float4(as_type<float>((c0 & 0xffffu) << 16), as_type<float>(c0 & 0xffff0000u),
+                                         as_type<float>((c1 & 0xffffu) << 16), as_type<float>(c1 & 0xffff0000u));
+                acc += dot(wv, xp4[j4]);
+            }
         }
-        acc += wv * x[col];
+    } else {
+        for (uint col = lane; col < p.n; col += 32) {
+            ulong index = ulong(row) * p.n + col;
+            float wv;
+            if (p.bits == 0) wv = mk_load(w, p.w, p.dtype, index);
+            else {
+                ulong group = index / p.group;
+                wv = mk_code(w, p.w, p.bits, index) * mk_load(s, p.s, p.sdtype, group) + mk_load(b, p.b, p.bdtype, group);
+            }
+            acc += wv * x[col];
+        }
     }
     acc = simd_sum(acc);
     if (lane == 0) arena[p.y + (p.row0 + t) * p.ys + row] = (p.flags & MK_ROUND_OUT) ? mk_bf16(acc) : acc;
@@ -457,15 +481,46 @@ kernel void mk_gated_delta_net(device const uchar *a_log [[buffer(0)]],
     uint E = (p.dim + 31u) / 32u;
 
     device float *st_ptr = state + (ulong(hv) * p.m + dv) * p.dim;
+    float a_exp = metal::precise::exp(mk_load(a_log, p.w, p.dtype, hv));
+    float dt_b = mk_load(dt_bias, p.s, p.sdtype, hv);
+    float scale_q = metal::rsqrt(float(p.dim));
+
+    if (p.dim == 128u && ((p.x & 3u) == 0u) && ((p.xs & 3u) == 0u)) {
+        device float4 *st4_ptr = reinterpret_cast<device float4 *>(st_ptr);
+        float4 st4 = st4_ptr[lane];
+        for (uint r = 0; r < p.rows; ++r) {
+            uint row = p.row0 + r;
+            device const float *row_qkv = arena + p.x + ulong(row) * p.xs;
+            float4 qq4 = reinterpret_cast<const device float4 *>(row_qkv + ulong(hk) * 128u)[lane];
+            float4 kk4 = reinterpret_cast<const device float4 *>(row_qkv + key_dim + ulong(hk) * 128u)[lane];
+            float v_val = row_qkv[2u * key_dim + ulong(hv) * p.m + dv];
+            float a_val = arena[p.y + ulong(row) * p.ys + hv];
+            float b_val = arena[p.z + ulong(row) * p.zs + hv];
+
+            float sp_in = a_val + dt_b;
+            float sp = sp_in > 20.0f ? sp_in : metal::precise::log(1.0f + metal::precise::exp(sp_in));
+            float g_val = metal::precise::exp(-a_exp * sp);
+            float beta_val = mk_sigmoid(b_val);
+
+            float q_inv = metal::rsqrt(simd_sum(dot(qq4, qq4)) + p.eps) * scale_q;
+            float k_inv = metal::rsqrt(simd_sum(dot(kk4, kk4)) + p.eps);
+            float4 kn4 = kk4 * k_inv;
+            st4 *= g_val;
+            float kv_mem = simd_sum(dot(st4, kn4));
+            float delta = (v_val - kv_mem) * beta_val;
+            st4 += kn4 * delta;
+            float out = simd_sum(dot(st4, qq4 * q_inv));
+            if (lane == 0u) arena[p.every + ulong(row) * p.pad_k + ulong(hv) * p.m + dv] = out;
+        }
+        st4_ptr[lane] = st4;
+        return;
+    }
+
     float st[8];
     for (uint e = 0; e < E; ++e) {
         uint c = E * lane + e;
         st[e] = (c < p.dim) ? st_ptr[c] : 0.0f;
     }
-
-    float a_exp = metal::precise::exp(mk_load(a_log, p.w, p.dtype, hv));
-    float dt_b = mk_load(dt_bias, p.s, p.sdtype, hv);
-    float scale_q = metal::rsqrt(float(p.dim));
 
     for (uint r = 0; r < p.rows; ++r) {
         uint row = p.row0 + r;

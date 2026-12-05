@@ -815,6 +815,25 @@ theorem int4_pair_word_bounds (segment columns : Nat)
     (hs : segment < columns / 16) (ha : columns % 64 = 0) :
     segment * 2 + 1 < columns / 8 := by omega
 
+/-- A 32-weight quantization group contains four 8-weight packed words and two 16-input segments. -/
+theorem int4_chunk_indices_g32 (column : Nat) :
+    column % 32 / 8 < 4 ∧ column % 8 < 8 ∧
+    column / 32 * 4 + column % 32 / 8 = column / 8 ∧
+    (column / 32 * 4 + column % 32 / 8) * 8 + column % 8 = column := by
+  omega
+
+theorem int4_group_word_bounds_g32 (column columns : Nat)
+    (hc : column < columns) (haligned : columns % 32 = 0) :
+    column / 32 < columns / 32 ∧ column / 8 < columns / 8 := by
+  omega
+
+theorem int4_pair_group_g32 (segment j : Nat) (hj : j < 16) :
+    (segment * 16 + j) / 32 = segment / 2 := by omega
+
+theorem int4_pair_word_bounds_g32 (segment columns : Nat)
+    (hs : segment < columns / 16) (ha : columns % 32 = 0) :
+    segment * 2 + 1 < columns / 8 := by omega
+
 /-- Euclidean decomposition at any nibble: the high quotient and low residue
 reconstruct the original word exactly, without a machine overflow model. -/
 theorem int4_split_reconstruction (word lane : Nat) :
