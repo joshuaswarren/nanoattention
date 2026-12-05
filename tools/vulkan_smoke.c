@@ -2,13 +2,14 @@
 // (src/metal_linux.c on metal2vk) end-to-end on a Linux Vulkan device.
 //
 //   cc -O2 -o vulkan_smoke tools/vulkan_smoke.c src/metal_linux.c \
-//      -I <metal2vk>/host/m2v-host/include -L <m2v-host>/target/release -lmetal2vk -lvulkan
-//   M2V_DEVICE=<index> ./vulkan_smoke <lib.m2vlib>
+//      -I <metal2vk>/host/m2v-host/include -L <m2v>/host/target/release -lmetal2vk -lvulkan
+//   M2V_DEVICE=<index> M2V_POLICY_FILE=<policy.json> ./vulkan_smoke <lib.m2vlib>
 //
-// The fixture vary_add.m2vlib from metal2vk's test suite works out of the
-// box: kernel `vary` computes out[i] = in[i] + k + len_bytes over one buffer.
-// A translated nano mega .m2vlib works the same once tools/nano-m2v.sh
-// produces one (then dispatch a nano kernel name instead of "vary").
+// The fixture descriptors.m2vlib from metal2vk's test suite works out of the
+// box: kernel `add_scalar` computes b[i] = a[i] + k over two buffers with the
+// float POD at arg 2. A translated nano mega .m2vlib works the same once
+// tools/nano-m2v.sh produces one (nano POD sits at [[buffer(8)]]: use
+// fm_dispatch then, not fm_dispatch_pi).
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -25,9 +26,14 @@ extern void *fm_contents(void *buf);
 extern void fm_release(void *buf);
 extern int fm_dispatch(void *ctx, const char *name, void *const *buffers, size_t count,
                        const void *params, size_t param_size, size_t threads, size_t group);
+// Linux-only: POD at an explicit arg index (fixture kernels don't use [[buffer(8)]]).
+extern int fm_dispatch_pi(void *ctx, const char *name, void *const *buffers, size_t count,
+                          unsigned pod_index, const void *params, size_t param_size,
+                          size_t threads, size_t group);
 extern int fm_finish(void *ctx);
 
 #define N 256
+#define K 2.5f
 
 static unsigned char *read_all(const char *path, size_t *len) {
     FILE *f = fopen(path, "rb");
@@ -54,40 +60,36 @@ int main(int argc, char **argv) {
     if (!ctx) { fprintf(stderr, "fm_open_lib: %s\n", fm_error()); return 1; }
     printf("device: %s\n", fm_device_name(ctx));
 
-    void *buf = fm_alloc(ctx, N * sizeof(float));
-    if (!buf) { fprintf(stderr, "fm_alloc: %s\n", fm_error()); return 1; }
-    float *px = fm_contents(buf);
-    for (int i = 0; i < N; ++i) px[i] = (float)(i + 1);
+    void *a = fm_alloc(ctx, N * sizeof(float));
+    void *b = fm_alloc(ctx, N * sizeof(float));
+    if (!a || !b) { fprintf(stderr, "fm_alloc: %s\n", fm_error()); return 1; }
+    float *pa = fm_contents(a);
+    float *pb = fm_contents(b);
+    for (int i = 0; i < N; ++i) { pa[i] = (float)(i + 1); pb[i] = -1.0f; }
 
-    // `vary` takes one buffer and no POD params (param_size 0 skips set_bytes).
-    void *bufs[] = { buf };
-    if (!fm_dispatch(ctx, "vary", bufs, 1, NULL, 0, N, 64)) {
-        fprintf(stderr, "fm_dispatch: %s\n", fm_error());
+    float k = K;
+    void *bufs[] = { a, b };
+    if (!fm_dispatch_pi(ctx, "add_scalar", bufs, 2, 2, &k, sizeof(k), N, 64)) {
+        fprintf(stderr, "fm_dispatch_pi: %s\n", fm_error());
         return 1;
     }
     if (!fm_finish(ctx)) { fprintf(stderr, "fm_finish: %s\n", fm_error()); return 1; }
 
-    // vary adds one constant offset everywhere: out[i] - in[i] is uniform and
-    // nonzero (len_bytes + the function constant, 1024 + k for a 1 KiB buffer).
     int mismatches = 0;
-    float delta = px[0] - 1.0f;
     for (int i = 0; i < N; ++i) {
-        float d = px[i] - (float)(i + 1);
-        if (fabsf(d - delta) > 1e-3f) {
-            if (mismatches++ < 5) printf("  mismatch at %d: delta %.3f (want %.3f)\n", i, d, delta);
+        float want = (float)(i + 1) + K;
+        if (fabsf(pb[i] - want) > 1e-3f) {
+            if (mismatches++ < 5) printf("  b[%d] = %.3f, want %.3f\n", i, pb[i], want);
         }
     }
-    if (delta == 0.0f) {
-        fprintf(stderr, "FAIL: buffer unchanged — kernel did not run\n");
-        return 1;
-    }
     if (mismatches) {
-        fprintf(stderr, "FAIL: %d non-uniform deltas\n", mismatches);
+        fprintf(stderr, "FAIL: %d mismatches\n", mismatches);
         return 1;
     }
-    printf("PASS: vary out[i] = in[i] + %.3f uniformly over %d lanes (device %s)\n",
-           delta, N, fm_device_name(ctx));
-    fm_release(buf);
+    printf("PASS: add_scalar b[i] = a[i] + %.3f over %d lanes (device %s)\n",
+           K, N, fm_device_name(ctx));
+    fm_release(a);
+    fm_release(b);
     fm_close(ctx);
     free(lib);
     return 0;

@@ -105,7 +105,7 @@ static int end_encoder(FMContext *c) {
     if (!c->encoder) return 1;
     int ok = m2vf(m2v_encoder_end(c->encoder), "end encoder");
     c->encoder = NULL;
-    return ok;
+    return ok && m2vf(m2v_cmdbuf_end(c->command), "end command buffer");
 }
 
 // Submit the open command buffer without waiting; records a pending slot and
@@ -205,6 +205,10 @@ int fm_finish(void *context) {
         if (c->event) m2v_queue_signal_event(c->queue, c->event, sync.seq);
         ++c->submissions;
         if (c->event) m2v_event_wait(c->event, sync.seq, UINT64_MAX);
+        // The event can fire before the on_complete callback lands; spin on the
+        // callback flag so callers never read a buffer the GPU still owns.
+        while (!__atomic_load_n(&sync.finished, __ATOMIC_ACQUIRE)) {}
+        if (sync.finished < 0) ok = m2vf(m2v_status_ERROR, "Vulkan submission failed");
         m2v_cmdbuf_release(held);
         c->command = NULL;
     }
@@ -297,7 +301,7 @@ static m2v_pipeline *pipeline_for(FMContext *c, const char *name) {
 
 static int dispatch_common(FMContext *c, const char *name, void *const *buffers, size_t count,
                            const void *params, size_t param_size, size_t threads, size_t group,
-                           void *indirect_buf, size_t indirect_off) {
+                           void *indirect_buf, size_t indirect_off, uint32_t pod_index) {
     if (!pipeline_cache) { fail("no open context"); return 0; }
     if (count > 8) { fail("Too many buffers"); return 0; }
     m2v_pipeline *pipeline = pipeline_for(c, name);
@@ -319,7 +323,7 @@ static int dispatch_common(FMContext *c, const char *name, void *const *buffers,
     }
     // Nano kernels all take their POD block as [[buffer(8)]]; kernels with no
     // POD argument (param_size 0) need no push-constant write at all.
-    if (param_size && !m2vf(m2v_encoder_set_bytes(c->encoder, 8, params, param_size), "set params"))
+    if (param_size && !m2vf(m2v_encoder_set_bytes(c->encoder, pod_index, params, param_size), "set params"))
         return 0;
     m2v_status s = indirect_buf
         ? m2v_encoder_dispatch_indirect(c->encoder, m2v_buffer_gpu_address(indirect_buf) + indirect_off,
@@ -333,12 +337,20 @@ static int dispatch_common(FMContext *c, const char *name, void *const *buffers,
 }
 int fm_dispatch(void *opaque, const char *name, void *const *buffers, size_t count,
                 const void *params, size_t param_size, size_t threads, size_t group) {
-    return dispatch_common(opaque, name, buffers, count, params, param_size, threads, group, NULL, 0);
+    return dispatch_common(opaque, name, buffers, count, params, param_size, threads, group, NULL, 0, 8);
+}
+// Linux-only probe path: POD at a caller-chosen arg index, for m2v fixture
+// kernels that do not follow the nano [[buffer(8)]] convention.
+int fm_dispatch_pi(void *opaque, const char *name, void *const *buffers, size_t count,
+                   uint32_t pod_index, const void *params, size_t param_size,
+                   size_t threads, size_t group) {
+    return dispatch_common(opaque, name, buffers, count, params, param_size, threads, group,
+                           NULL, 0, pod_index);
 }
 int fm_dispatch_indirect(void *opaque, const char *name, void *const *buffers, size_t count,
                          const void *params, size_t param_size,
                          void *indirect_buf, size_t indirect_off, size_t group) {
-    return dispatch_common(opaque, name, buffers, count, params, param_size, 0, group, indirect_buf, indirect_off);
+    return dispatch_common(opaque, name, buffers, count, params, param_size, 0, group, indirect_buf, indirect_off, 8);
 }
 int fm_blit_copy(void *opaque, void *src, size_t src_off, void *dst, size_t dst_off, size_t size) {
     FMContext *c = opaque;
@@ -368,14 +380,14 @@ int fm_d2_dispatch(void *opaque, const char *name, void *const *buffers, size_t 
                    const void *params, size_t param_size, size_t threads, size_t group, int flags) {
     FMContext *c = opaque;
     if (!(flags & FM_D2_BARRIER)) c->has_dispatch = 0; // caller owns the hazard
-    return dispatch_common(c, name, buffers, count, params, param_size, threads, group, NULL, 0);
+    return dispatch_common(c, name, buffers, count, params, param_size, threads, group, NULL, 0, 8);
 }
 int fm_d2_dispatch_indirect(void *opaque, const char *name, void *const *buffers, size_t count,
                             const void *params, size_t param_size,
                             void *indirect_buf, size_t indirect_off, size_t group, int flags) {
     FMContext *c = opaque;
     if (!(flags & FM_D2_BARRIER)) c->has_dispatch = 0;
-    return dispatch_common(c, name, buffers, count, params, param_size, 0, group, indirect_buf, indirect_off);
+    return dispatch_common(c, name, buffers, count, params, param_size, 0, group, indirect_buf, indirect_off, 8);
 }
 int fm_d2_commit(void *opaque) { return commit_async(opaque); }
 int fm_d2_flush_async(void *opaque) {
